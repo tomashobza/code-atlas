@@ -39,7 +39,7 @@ struct ContextualSourceSheetLayout: Equatable {
 
         let usableW = max(CodeLayoutMetrics.charWidth, w - CodeLayoutMetrics.codeLeftInset - CodeLayoutMetrics.filePadding)
         self.maxDrawCols = min(
-            CodeLayoutMetrics.maxVisualCols,
+            CodeLayoutMetrics.maxSheetCols,
             max(1, Int(floor(usableW / CodeLayoutMetrics.charWidth)))
         )
 
@@ -134,7 +134,8 @@ enum ContextualSourceSheetRenderer {
         var totalBytes = 0
 
         // 1. Sheet backdrop, exact highlight line wash + gutter pip, role accent bar, and crisp borders
-        if let backdrop = buildBackdropNode(layout: layout, role: role) {
+        let extraOffsets = source.extraHighlightLines.map { $0 - source.highlightLine }
+        if let backdrop = buildBackdropNode(layout: layout, role: role, extraLineOffsets: extraOffsets) {
             backdrop.node.name = backdropNodeName
             backdrop.node.renderingOrder += sheetOrderBase
             root.addChildNode(backdrop.node)
@@ -151,7 +152,7 @@ enum ContextualSourceSheetRenderer {
 
         // 3. Batched GPU glyph meshes using the exact same GlyphAtlas & CodeTokenizer as normal atlas
         if layout.visibleLineCount > 0 {
-            let chunkSize = CodeLayoutMetrics.glyphChunkLines
+            let chunkSize = CodeLayoutMetrics.sheetChunkLines
             var startLine = 1
             while startLine <= layout.visibleLineCount {
                 let endLine = min(layout.visibleLineCount, startLine + chunkSize - 1)
@@ -203,7 +204,8 @@ enum ContextualSourceSheetRenderer {
 
     private static func buildBackdropNode(
         layout: ContextualSourceSheetLayout,
-        role: SymbolGraphNode.Role
+        role: SymbolGraphNode.Role,
+        extraLineOffsets: [Int] = []
     ) -> (node: SCNNode, bytes: Int)? {
         let w = layout.frameSize.width
         let h = layout.frameSize.height
@@ -244,6 +246,17 @@ enum ContextualSourceSheetRenderer {
         }
         if let pipRect = layout.highlightPipRect {
             emit(pipRect, SIMD4<Float>(roleAccent.x, roleAccent.y, roleAccent.z, 0.96))
+        }
+        if let first = layout.highlightRect {
+            for offset in extraLineOffsets {
+                let dy = CGFloat(offset) * CodeLayoutMetrics.lineHeight
+                let band = first.offsetBy(dx: 0, dy: -dy)
+                guard band.minY >= 0, band.maxY <= layout.headerRect.minY else { continue }
+                emit(band, SIMD4<Float>(roleAccent.x, roleAccent.y, roleAccent.z, Float(0.16)))
+                emit(
+                    CGRect(x: 0, y: band.minY, width: 4.5, height: band.height),
+                    SIMD4<Float>(roleAccent.x, roleAccent.y, roleAccent.z, Float(0.96)))
+            }
         }
 
         // Header band

@@ -80,7 +80,7 @@ struct SymbolGraphSourceBlockTests {
         let hugeBlock = hugeFocus.sourceBlock
         #expect(hugeBlock != nil)
         #expect(hugeBlock?.firstLine == 1)
-        #expect(hugeBlock?.lines.count == SymbolGraphIndex.maxFocusBlockLines)
+        #expect(hugeBlock?.lines.count == 42) // the whole declaration, not a window
         #expect(hugeBlock?.highlightLine == 1)
         #expect(hugeFocus.frame.height > smallFocus.frame.height)
     }
@@ -135,7 +135,8 @@ struct SymbolGraphSourceBlockTests {
         let graph = SymbolGraphIndex(index: index)
         let neighborhood = graph.neighborhood(for: "src/target.ts#target")!
         let sites = Array(neighborhood.nodes.dropFirst())
-        #expect(sites.count == 3)
+        // Both uses inside hugeCaller share its block.
+        #expect(sites.count == 2)
 
         let smallSite = sites.first { $0.filePath == "src/small.ts" }!
         let smallBlock = smallSite.sourceBlock!
@@ -144,21 +145,16 @@ struct SymbolGraphSourceBlockTests {
         #expect(smallBlock.highlightLine == 3)
         #expect(smallBlock.lines == smallCallerLines)
 
-        let hugeMidSite = sites.first { $0.filePath == "src/huge.ts" && $0.line == 26 }!
+        let hugeMidSite = sites.first { $0.filePath == "src/huge.ts" }!
         let hugeMidBlock = hugeMidSite.sourceBlock!
-        #expect(hugeMidBlock.lines.count == SymbolGraphIndex.maxReferenceBlockLines)
+        #expect(hugeMidBlock.lines == hugeCallerLines)
+        #expect(hugeMidBlock.extraHighlightLines == [50])
         #expect(hugeMidBlock.firstLine >= 1 && hugeMidBlock.lastLine <= hugeCallerLines.count)
         #expect(hugeMidBlock.highlightLine == 26)
         #expect(hugeMidBlock.firstLine <= 26 && 26 <= hugeMidBlock.lastLine)
         #expect(hugeMidBlock.lines[26 - hugeMidBlock.firstLine] == "  const mid = target(25);")
 
-        let hugeTailSite = sites.first { $0.filePath == "src/huge.ts" && $0.line == 50 }!
-        let hugeTailBlock = hugeTailSite.sourceBlock!
-        #expect(hugeTailBlock.lines.count == SymbolGraphIndex.maxReferenceBlockLines)
-        #expect(hugeTailBlock.lastLine == hugeCallerLines.count)
-        #expect(hugeTailBlock.highlightLine == 50)
-        #expect(hugeTailBlock.firstLine <= 50 && 50 <= hugeTailBlock.lastLine)
-        #expect(hugeTailBlock.lines[50 - hugeTailBlock.firstLine] == "  const tail = target(49);")
+        #expect(hugeMidBlock.lines[50 - hugeMidBlock.firstLine] == "  const tail = target(49);")
 
         // Larger bounded block produces a taller frame than the 4-line small block
         #expect(hugeMidSite.frame.height > smallSite.frame.height)
@@ -300,7 +296,7 @@ struct SymbolGraphSourceBlockTests {
         #expect(neighborhood.nodes[0].subtitle == "12 of 18 refs")
 
         let focus = neighborhood.nodes[0]
-        #expect(focus.frame.width >= 360 && focus.frame.width <= 680)
+        #expect(focus.frame.width >= 360 && focus.frame.width <= 1240)
 
         // Every node has valid sourceBlock within line bounds and width constraints
         for node in neighborhood.nodes {
@@ -313,7 +309,7 @@ struct SymbolGraphSourceBlockTests {
 
             if node.role != .focus {
                 #expect(block.lines.count <= SymbolGraphIndex.maxReferenceBlockLines)
-                #expect(node.frame.width >= 320 && node.frame.width <= 600)
+                #expect(node.frame.width >= 320 && node.frame.width <= 1240)
                 #expect(node.frame.maxX < focus.frame.minX)
             }
         }

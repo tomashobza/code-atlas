@@ -18,6 +18,8 @@ enum CodeLayoutMetrics {
     static let codeLeftInset: CGFloat = 14.0
     static let tabWidth: Int = 2
     static let maxVisualCols: Int = 96
+    static let maxSheetCols: Int = 160
+    static let sheetChunkLines: Int = 96
     static let glyphChunkLines: Int = 128
 
     // perf: below four screen points, glyph detail is indistinguishable from the strips.
@@ -804,7 +806,8 @@ enum CodeAtlasGeometry {
         let lineH = Float(CodeLayoutMetrics.lineHeight)
         let originX = Float(codeOriginX)
         let topY = Float(topOfCodeY)
-        let cappedCols = min(maxDrawCols, CodeLayoutMetrics.maxVisualCols)
+        // note: indices are UInt16, so callers keep lines x columns x 4 under 65,536 per chunk
+        let cappedCols = maxDrawCols
 
         let lineCount = max(0, endLine - startLine + 1)
         var verts: [GlyphVertex] = []

@@ -98,8 +98,9 @@ struct SymbolGraphReferenceTests {
         // Deterministic node IDs across separate SymbolGraphIndex instances
         #expect(n1.nodes.map(\.id) == n2.nodes.map(\.id))
         #expect(n1.totalReferenceCount == 5)
-        #expect(n1.nodes.count == 6) // 1 focus + 5 exact reference sites
-        #expect(n1.edges.count == 5)
+        // 1 focus + 4 blocks: the two uses on line 4 of run() share its block
+        #expect(n1.nodes.count == 5)
+        #expect(n1.edges.count == 4)
 
         let focus = n1.nodes[0]
         #expect(focus.role == .focus)
@@ -110,7 +111,7 @@ struct SymbolGraphReferenceTests {
         #expect(graph1.referenceLocation(for: focus.id) == nil)
 
         let sites = Array(n1.nodes.dropFirst())
-        #expect(Set(sites.map(\.id)).count == 5)
+        #expect(Set(sites.map(\.id)).count == 4)
         #expect(sites.allSatisfy { $0.role == .incoming })
 
         // Every synthetic site ID resolves to exact (file, line) and hits in neighborhood
@@ -128,7 +129,7 @@ struct SymbolGraphReferenceTests {
         // Includes top-level sites (lines 1 and 2 in src/b.ts) and both same-line sites on line 4
         #expect(resolvedLocations.contains { $0 == ("src/b.ts", 1) })
         #expect(resolvedLocations.contains { $0 == ("src/b.ts", 2) })
-        #expect(resolvedLocations.filter { $0 == ("src/b.ts", 4) }.count == 2)
+        #expect(resolvedLocations.filter { $0 == ("src/b.ts", 4) }.count == 1)
         #expect(resolvedLocations.contains { $0 == ("src/a.ts", 3) })
 
         let topLevelSites = sites.filter { $0.badgeText == "top-level" }
@@ -191,9 +192,15 @@ struct SymbolGraphReferenceTests {
         let neighborhood = graph.neighborhood(for: "src/core.ts#target")!
 
         #expect(neighborhood.totalReferenceCount == 23)
-        #expect(neighborhood.nodes.count == 1 + SymbolGraphIndex.maxReferenceSites)
-        #expect(neighborhood.edges.count == SymbolGraphIndex.maxReferenceSites)
-        #expect(neighborhood.nodes[0].subtitle == "12 of 23 refs")
+        // The 15 calls inside noisy() share one block, so every reference fits: 1 noisy + 3 users + 5 imports.
+        #expect(neighborhood.nodes.count == 1 + 9)
+        #expect(neighborhood.edges.count == 9)
+        #expect(neighborhood.nodes[0].subtitle == "23 refs")
+        let noisy = neighborhood.nodes.first { $0.filePath == "src/noisy.ts" }!
+        #expect(noisy.sourceBlock?.lines.count == 17)
+        #expect(noisy.sourceBlock?.extraHighlightLines.count == 14)
+        // Real usages still rank ahead of pure imports.
+        #expect(neighborhood.nodes.dropFirst().prefix(4).allSatisfy { !$0.filePath.hasPrefix("src/imp") })
 
         let shownFiles = Set(neighborhood.nodes.dropFirst().map(\.filePath))
         // All 3 distinct usage files + noisy.ts are represented; none of the 5 pure imports displaced real usages
@@ -201,9 +208,6 @@ struct SymbolGraphReferenceTests {
         #expect(shownFiles.contains("src/user1.ts"))
         #expect(shownFiles.contains("src/user2.ts"))
         #expect(shownFiles.contains("src/noisy.ts"))
-        for i in 0..<5 {
-            #expect(!shownFiles.contains("src/imp\(i).ts"))
-        }
     }
 
     @Test("Empty refs array still renders focus declaration excerpt with 0 refs and distinctive focus highlight")

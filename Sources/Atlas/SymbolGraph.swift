@@ -22,6 +22,8 @@ struct AtlasSourceBlock: Equatable {
     let firstLine: Int
     let lines: [String]
     let highlightLine: Int
+    /// Further uses of the focused symbol inside the same block.
+    var extraHighlightLines: [Int] = []
 
     var lastLine: Int {
         firstLine + max(0, lines.count - 1)
@@ -133,8 +135,10 @@ struct SymbolNeighborhood {
 
 struct SymbolGraphIndex {
     static let maxReferenceSites = 12
-    static let maxFocusBlockLines = 24
-    static let maxReferenceBlockLines = 16
+    // note: blocks are shown whole; this only bounds geometry for a use inside a multi-thousand-line scope
+    static let maxFocusBlockLines = 400
+    static let maxReferenceBlockLines = 400
+    private static let unscopedContextLines = 16
     private static let topLevelContextRadius = 2
     private static let maxBlockScanLines = 120
     private static let siteIDPrefix = "ref-site:"
@@ -304,7 +308,34 @@ struct SymbolGraphIndex {
 
         let totalRefs = uniqueIndices.count
         let rankedIndices = rankReferenceSites(uniqueIndices, allRefs: allRefs, focusFile: focusMeta.filePath)
-        let shownIndices = Array(rankedIndices.prefix(Self.maxReferenceSites))
+        // Uses inside one function share its block: show the block once and highlight every use in it.
+        var shownIndices: [Int] = []
+        var shownBlocks: [AtlasSourceBlock?] = []
+        var blockSlot: [String: Int] = [:]
+        var coveredRefs = 0
+        for refIdx in rankedIndices.prefix(400) {
+            let ref = allRefs[refIdx]
+            let block = referenceSourceBlock(file: ref.file, line: ref.line, enclosingSymbolID: ref.from)
+            if let block {
+                let key = "\(block.file):\(block.firstLine):\(block.lines.count)"
+                if let slot = blockSlot[key] {
+                    if ref.line != shownBlocks[slot]?.highlightLine,
+                        shownBlocks[slot]?.extraHighlightLines.contains(ref.line) == false
+                    {
+                        shownBlocks[slot]?.extraHighlightLines.append(ref.line)
+                    }
+                    coveredRefs += 1
+                    continue
+                }
+                guard shownIndices.count < Self.maxReferenceSites else { continue }
+                blockSlot[key] = shownIndices.count
+            } else if shownIndices.count >= Self.maxReferenceSites {
+                continue
+            }
+            shownIndices.append(refIdx)
+            shownBlocks.append(block)
+            coveredRefs += 1
+        }
 
         let colGap: CGFloat = 180
         let subColGap: CGFloat = 48
@@ -323,8 +354,8 @@ struct SymbolGraphIndex {
         let focusBlock = declarationSourceBlock(for: focusMeta, maxLines: Self.maxFocusBlockLines)
         let focusSize = Self.nodeSize(for: focusBlock, isFocus: true)
         let totalLabel: String
-        if totalRefs > shownIndices.count {
-            totalLabel = "\(shownIndices.count) of \(totalRefs) refs"
+        if totalRefs > coveredRefs {
+            totalLabel = "\(coveredRefs) of \(totalRefs) refs"
         } else {
             totalLabel = totalRefs == 1 ? "1 ref" : "\(totalRefs) refs"
         }
@@ -359,10 +390,7 @@ struct SymbolGraphIndex {
         edges.reserveCapacity(shownIndices.count)
 
         if !shownIndices.isEmpty {
-            let siteBlocks: [AtlasSourceBlock?] = shownIndices.map { refIdx in
-                let ref = allRefs[refIdx]
-                return referenceSourceBlock(file: ref.file, line: ref.line, enclosingSymbolID: ref.from)
-            }
+            let siteBlocks = shownBlocks
             let siteSizes = siteBlocks.map { Self.nodeSize(for: $0, isFocus: false) }
             let siteFrames = Self.layoutSideColumns(
                 sizes: siteSizes,
@@ -995,7 +1023,7 @@ struct SymbolGraphIndex {
             }
         }
 
-        let end = scopeEnd ?? min(lines.count, max(targetLine, start + maxReferenceBlockLines - 1))
+        let end = scopeEnd ?? min(lines.count, max(targetLine, start + unscopedContextLines - 1))
         guard start <= targetLine && targetLine <= end else { return nil }
         return start...end
     }
@@ -1011,12 +1039,12 @@ struct SymbolGraphIndex {
         }
 
         let minWidth: CGFloat = isFocus ? 360 : 320
-        let maxWidth: CGFloat = isFocus ? 680 : 600
+        let maxWidth: CGFloat = 1240
         let headerHeight: CGFloat = isFocus ? 58 : 50
         let codeVerticalPadding: CGFloat = CodeLayoutMetrics.filePadding * 2 + 4
 
         let maxLineCols = block.lines.reduce(0) { longest, line in
-            max(longest, CodeLayoutMetrics.visualLength(of: line, cap: CodeLayoutMetrics.maxVisualCols))
+            max(longest, CodeLayoutMetrics.visualLength(of: line, cap: CodeLayoutMetrics.maxSheetCols))
         }
         let lineNumDigits = max(2, String(block.lastLine).count)
         let gutterWidth = CGFloat(lineNumDigits + 1) * CodeLayoutMetrics.charWidth + 12
