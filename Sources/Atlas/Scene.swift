@@ -37,6 +37,7 @@ final class AtlasScene {
 
     private let symbolGraph: SymbolGraphIndex
     private var cachedNeighborhood: SymbolNeighborhood?
+    private var reviewOutlineNode: SCNNode?
     private static let maxGlyphBuildsPerPass = 6
     /// True when the last update left visible text unbuilt; the host should update again soon.
     private(set) var hasPendingGlyphWork = false
@@ -633,6 +634,40 @@ final class AtlasScene {
         }
     }
 
+    /// World rect of a run of lines in a file sheet, full sheet width.
+    func blockRect(file: String, startLine: Int, endLine: Int) -> CGRect? {
+        guard let idx = fileIndexByPath[file] else { return nil }
+        let frame = files[idx].frame
+        let top = frame.maxY - Self.fileHeaderHeight - Self.filePadding - CGFloat(max(1, startLine) - 1) * Self.lineHeight
+        let height = CGFloat(max(1, endLine - startLine + 1)) * Self.lineHeight
+        return CGRect(x: frame.minX, y: top - height, width: frame.width, height: height)
+    }
+
+    /// Outlines the block being reviewed. Rebuilt only when the step changes.
+    func setReviewHighlight(_ rect: CGRect?) {
+        guard let rect else {
+            reviewOutlineNode?.removeFromParentNode()
+            reviewOutlineNode = nil
+            return
+        }
+        let accent = NSColor(srgbRed: 0.98, green: 0.78, blue: 0.30, alpha: 1)
+        let line: CGFloat = 2
+        let quads: [(CGRect, NSColor)] = [
+            (rect, accent.withAlphaComponent(0.02)),
+            (CGRect(x: rect.minX, y: rect.minY, width: 4, height: rect.height), accent),
+            (CGRect(x: rect.minX, y: rect.maxY - line, width: rect.width, height: line), accent.withAlphaComponent(0.7)),
+            (CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: line), accent.withAlphaComponent(0.7)),
+            (CGRect(x: rect.maxX - line, y: rect.minY, width: line, height: rect.height), accent.withAlphaComponent(0.7)),
+        ]
+        let node = reviewOutlineNode ?? SCNNode()
+        node.geometry = SymbolGraphRenderer.makeBatchedQuadsGeometry(quads)
+        node.position = SCNVector3(0, 0, 0.004)
+        // note: above the sheet backdrop, below strips and glyphs
+        node.renderingOrder = -4
+        if node.parent == nil { atlasRoot.addChildNode(node) }
+        reviewOutlineNode = node
+    }
+
     func sourcePosition(filePath: String, line: Int) -> CGPoint? {
         guard let idx = fileIndexByPath[filePath] else { return nil }
         let file = files[idx]
@@ -646,6 +681,10 @@ final class AtlasScene {
     static let diffAdded = SIMD4<Float>(0.20, 0.72, 0.36, 1)
     static let diffRemoved = SIMD4<Float>(0.94, 0.30, 0.30, 1)
     static let diffFold = SIMD4<Float>(0.03, 0.04, 0.06, 0.55)
+    /// Unchanged code shown because it uses something the change touched.
+    static let diffContext = SIMD4<Float>(0.42, 0.60, 0.98, 1)
+    // note: quieter than the change itself so green and red stay the loudest thing on the sheet
+    static let diffContextAlpha: Float = 0.02
     // note: blending is linear, so a small alpha already reads as a clear tint on the dark sheet
     static let diffBandAlpha: Float = 0.05
 
@@ -667,6 +706,9 @@ final class AtlasScene {
                 bands.append((CGRect(x: frame.minX, y: y, width: 3, height: h), color))
             } else if mark == 126 {
                 bands.append((band, diffFold))
+            } else if mark == 99 {
+                bands.append((band, SIMD4<Float>(diffContext.x, diffContext.y, diffContext.z, diffContextAlpha)))
+                bands.append((CGRect(x: frame.minX, y: y, width: 3, height: h), diffContext))
             }
             i = j
         }

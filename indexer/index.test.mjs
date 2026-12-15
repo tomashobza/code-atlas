@@ -659,8 +659,9 @@ test("--diff folds unchanged code away and keeps the changed function whole", ()
   run("commit", "-qm", "base");
   write(["  const one = 1;", "  return one;"]);
 
-  const { files, refs } = indexDirectory(root, { diffBase: "main" });
+  const { files, refs, review } = indexDirectory(root, { diffBase: "main" });
   const a = files[0];
+  // the unchanged caller of the changed function is pulled in and marked 'c'
   assert.deepEqual(a.lines, [
     "// ... 12 unchanged lines",
     "export function target() {",
@@ -668,11 +669,76 @@ test("--diff folds unchanged code away and keeps the changed function whole", ()
     "  const one = 1;",
     "  return one;",
     "}",
-    "// ... 15 unchanged lines",
+    "// ... 12 unchanged lines",
+    "export function caller() {",
+    "  return target();",
+    "}",
   ]);
-  assert.equal(a.diff, "~ -++ ~");
-  assert.deepEqual(a.realLines, [0, 13, 0, 14, 15, 16, 0]);
-  assert.deepEqual(a.symbols.filter((s) => s.kind === "function").map((s) => [s.name, s.startLine, s.endLine]), [["target", 2, 6]]);
-  // the caller is folded away, so its reference goes with it
-  assert.equal(refs.filter((r) => r.to === "a.ts#target").length, 0);
+  assert.equal(a.diff, "~ -++ ~ccc");
+  assert.deepEqual(a.realLines, [0, 13, 0, 14, 15, 16, 0, 29, 30, 31]);
+  assert.deepEqual(
+    a.symbols.filter((s) => s.kind === "function").map((s) => [s.name, s.startLine, s.endLine]),
+    [["target", 2, 6], ["caller", 8, 10]]
+  );
+  assert.deepEqual(refs.filter((r) => r.to === "a.ts#target").map((r) => r.line), [9]);
+  assert.deepEqual(review, [
+    { id: "a.ts#target", file: "a.ts", startLine: 2, endLine: 6, title: "target", symbol: "a.ts#target", added: 2, removed: 1, callers: 1 },
+  ]);
 });
+
+function diffRepo(base, head) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "atlas-review-"));
+  const run = (...args) => execFileSync("git", ["-C", root, "-c", "user.email=a@b.c", "-c", "user.name=t", ...args]);
+  const write = (files) => {
+    for (const [name, lines] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
+      fs.writeFileSync(path.join(root, name), lines.join("\n"));
+    }
+  };
+  run("init", "-q", "-b", "main");
+  write(base);
+  run("add", ".");
+  run("commit", "-qm", "base");
+  write(head);
+  return root;
+}
+
+test("--diff pulls in callers from unchanged files, capped at 8, exact before name matches", () => {
+  const users = {};
+  for (let i = 0; i < 10; i++) {
+    users[`u${i}.ts`] = ['import { core } from "./core";', `export function use${i}() {`, "  return core();", "}"];
+  }
+  const base = {
+    "core.ts": ["export function core() {", "  return 1;", "}"],
+    "far.ts": ["export function far() {", "  return 0;", "}"],
+    ...users,
+  };
+  const root = diffRepo(base, { "core.ts": ["export function core() {", "  return 2;", "}"] });
+  const first = indexDirectory(root, { diffBase: "main" });
+  assert.equal(JSON.stringify(first), JSON.stringify(indexDirectory(root, { diffBase: "main" })));
+
+  assert.deepEqual(first.files.map((f) => f.path), ["core.ts", "u0.ts", "u1.ts", "u2.ts", "u3.ts", "u4.ts", "u5.ts", "u6.ts", "u7.ts"]);
+  const u0 = first.files[1];
+  assert.equal(u0.context, true);
+  assert.equal(u0.diff, " ccc");
+  assert.equal(first.files[0].context, undefined);
+  // every use is counted even though only 8 are shown
+  assert.equal(first.review[0].callers, 10);
+  assert.ok(first.refs.some((r) => r.file === "u0.ts" && r.to === "core.ts#core" && r.line === 3));
+});
+
+test("--diff orders review steps callee before caller, cycles by position, tests last", () => {
+  const fn = (name, body) => [`export function ${name}() {`, `  ${body}`, "}"];
+  const make = (v) => ({
+    "src/a.ts": [`export const SETTING = ${v};`, "", "", "", "", "", ...fn("top", `return mid() + ${v};`), ...fn("mid", `return leaf() + ${v};`), ...fn("leaf", `return ${v};`)],
+    "src/loop.ts": [...fn("ping", `return pong() + ${v};`), ...fn("pong", `return ping() + ${v};`)],
+    "aaa/first.test.ts": ['import { top } from "../src/a";', ...fn("check", `return top() + ${v};`)],
+  });
+  const root = diffRepo(make(1), make(2));
+  const { review } = indexDirectory(root, { diffBase: "main" });
+  assert.deepEqual(review.map((s) => s.title), ["a.ts:1", "leaf", "mid", "top", "ping", "pong", "check"]);
+  assert.deepEqual(review[0], { id: "src/a.ts:1", file: "src/a.ts", startLine: 1, endLine: 2, title: "a.ts:1", added: 1, removed: 1, callers: 0 });
+  // --all keeps whole files but reads in the same order
+  assert.deepEqual(indexDirectory(root, { diffBase: "main", all: true }).review.map((s) => s.title), review.map((s) => s.title));
+});
+

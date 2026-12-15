@@ -12,6 +12,50 @@ final class ControlsPanelView: NSVisualEffectView {
     var onToggleLayer: ((FileLayer, Bool) -> Void)?
     var onShowAllLayers: (() -> Void)?
     var onExpandedChanged: ((Bool) -> Void)?
+    /// Review stepping: -1 previous, +1 next.
+    var onReviewStep: ((Int) -> Void)?
+
+    private let reviewRow = NSStackView(views: [])
+    private let reviewLabel = NSTextField(labelWithString: "")
+    private let reviewPrevButton = ControlsPanelView.makeIconButton(
+        symbol: "chevron.up", tooltip: "Previous change (P)", identifier: "review-prev-button")
+    private let reviewNextButton = ControlsPanelView.makeIconButton(
+        symbol: "chevron.down", tooltip: "Next change (N)", identifier: "review-next-button")
+    private var lastReviewText: String? = "__uninitialized__"
+
+    var reviewText: String? { reviewRow.isHidden ? nil : reviewLabel.stringValue }
+
+    /// Shows where the reviewer is in the change, or hides the row when there is nothing to review.
+    func updateReview(text: String?, canPrevious: Bool, canNext: Bool) {
+        reviewPrevButton.isEnabled = canPrevious
+        reviewNextButton.isEnabled = canNext
+        guard text != lastReviewText else { return }
+        lastReviewText = text
+        reviewRow.isHidden = text == nil
+        reviewLabel.stringValue = text ?? ""
+        reviewLabel.setAccessibilityValue(text)
+    }
+
+    @objc private func reviewPrevClicked() { onReviewStep?(-1) }
+    @objc private func reviewNextClicked() { onReviewStep?(1) }
+
+    private func setupReviewRow() {
+        reviewLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        reviewLabel.textColor = .labelColor
+        reviewLabel.lineBreakMode = .byTruncatingMiddle
+        reviewLabel.setAccessibilityLabel("Review progress")
+        reviewLabel.setAccessibilityIdentifier("review-progress-label")
+        reviewLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 520).isActive = true
+        reviewPrevButton.target = self
+        reviewPrevButton.action = #selector(reviewPrevClicked)
+        reviewNextButton.target = self
+        reviewNextButton.action = #selector(reviewNextClicked)
+        reviewRow.setViews([reviewPrevButton, reviewNextButton, reviewLabel], in: .leading)
+        reviewRow.orientation = .horizontal
+        reviewRow.alignment = .centerY
+        reviewRow.spacing = 4
+        reviewRow.isHidden = true
+    }
 
     private(set) var isExpanded = false
     private(set) var isBusy = false
@@ -225,7 +269,8 @@ final class ControlsPanelView: NSVisualEffectView {
 
         setupDrawer()
 
-        let rootStack = NSStackView(views: [headerStack, drawerContainer])
+        setupReviewRow()
+        let rootStack = NSStackView(views: [headerStack, reviewRow, drawerContainer])
         rootStack.orientation = .vertical
         rootStack.alignment = .leading
         rootStack.spacing = 8
@@ -339,6 +384,7 @@ final class ControlsPanelView: NSVisualEffectView {
             ("Fit / 100%", "0 / 1"),
             ("Focus symbol", "Click symbol / Esc"),
             ("Expand block", "E / ⇧E all / click ▸"),
+            ("Review changes", "N next / P previous"),
             ("History", "⌃O / ⌃I  or  ⌘[ / ⌘]"),
             ("Toggle panel", "?"),
         ]

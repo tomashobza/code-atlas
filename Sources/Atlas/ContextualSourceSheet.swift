@@ -252,6 +252,10 @@ enum ContextualSourceSheetRenderer {
                 emit(CGRect(x: w - 4, y: y, width: 3, height: CodeLayoutMetrics.lineHeight), color)
             } else if mark == 126 {
                 emit(band, AtlasScene.diffFold)
+            } else if mark == 99 {
+                let color = AtlasScene.diffContext
+                emit(band, SIMD4<Float>(color.x, color.y, color.z, AtlasScene.diffContextAlpha))
+                emit(CGRect(x: w - 4, y: y, width: 3, height: CodeLayoutMetrics.lineHeight), color)
             }
         }
 

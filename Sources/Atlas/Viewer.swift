@@ -36,6 +36,8 @@ final class Viewer: NSView {
     private let layerCounts: [FileLayer: Int]
     private var atlasScene: AtlasScene
     private let canvasView: AtlasSCNView
+    static let minReviewScale: CGFloat = 0.45
+
     private struct FocusAnim {
         let symbol: String
         let graphCenter: CGPoint
@@ -51,6 +53,7 @@ final class Viewer: NSView {
     }
     private var focusAnim: FocusAnim?
     private var lastPointer: CGPoint?
+    private var reviewIndex: Int?
     private var focusTimer: Timer?
     private var _transitionFrameCount = 0
     private let hoverInspector: HoverInspectorView
@@ -317,6 +320,7 @@ final class Viewer: NSView {
             self?.showAllLayers()
             self?.window?.makeFirstResponder(self)
         }
+        controlsPanel.onReviewStep = { [weak self] delta in self?.stepReview(by: delta) }
         controlsPanel.onExpandedChanged = { [weak self] _ in
             self?.hoverInspector.clear()
             self?.window?.makeFirstResponder(self)
@@ -383,6 +387,7 @@ final class Viewer: NSView {
         forwardStack.removeAll()
 
         filteredIndex = pending.filteredIndex
+        reviewIndex = nil
         appliedHiddenLayers = pending.hiddenLayers
         atlasScene = pending.scene
         _filterRebuildCount += 1
@@ -472,6 +477,78 @@ final class Viewer: NSView {
             graphTitle: graphTitle,
             zoomPercent: zoomPct
         )
+        let steps = reviewSteps
+        var reviewText: String?
+        if let i = reviewIndex, steps.indices.contains(i) {
+            let step = steps[i]
+            reviewText = "\(i + 1) / \(steps.count)  ·  \(step.title)  +\(step.added) −\(step.removed)"
+            if step.callers > 0 {
+                reviewText! += "  ·  \(step.callers) \(step.callers == 1 ? "use" : "uses") outside the change"
+            }
+        } else if !steps.isEmpty {
+            reviewText = "\(steps.count) changes  ·  press N to start"
+        }
+        controlsPanel.updateReview(
+            text: reviewText,
+            canPrevious: (reviewIndex ?? 0) > 0,
+            canNext: !steps.isEmpty && (reviewIndex ?? -1) < steps.count - 1)
+    }
+
+    // MARK: - Guided Review
+
+    private var reviewSteps: [AtlasReviewStep] { filteredIndex.review ?? [] }
+    var reviewChipText: String? { controlsPanel.reviewText }
+    var currentReviewStep: AtlasReviewStep? { reviewIndex.flatMap { reviewSteps.indices.contains($0) ? reviewSteps[$0] : nil } }
+
+    /// Moves to the next (+1) or previous (-1) changed block in reading order and frames it.
+    func stepReview(by delta: Int) {
+        let steps = reviewSteps
+        guard !steps.isEmpty else { return }
+        let target: Int
+        if let current = reviewIndex {
+            target = current + delta
+        } else if delta > 0 {
+            target = 0
+        } else {
+            return
+        }
+        guard steps.indices.contains(target) else { return }
+        let step = steps[target]
+        guard let rect = atlasScene.blockRect(file: step.file, startLine: step.startLine, endLine: step.endLine),
+            bounds.width > 0, bounds.height > 0
+        else { return }
+
+        flushPendingSceneUpdate()
+        cancelTransition()
+        hoverInspector.clear()
+        pushJumpOrigin()
+        reviewIndex = target
+        atlasScene.setReviewHighlight(rect)
+
+        // note: the top of the view is taken by the panel and the breadcrumb
+        let topInset: CGFloat = 96
+        let usable = bounds.height - topInset - 24
+        let fit = usable / rect.height
+        let targetScale = clampScale(min(Self.readingScale, max(Self.minReviewScale, fit)))
+        let viewW = bounds.width / targetScale
+        let centerX = rect.width <= viewW ? rect.midX : rect.minX + viewW / 2 - 24 / targetScale
+        // a block that fits sits in the middle of the free area; a taller one starts at its top
+        let centerY = fit >= targetScale
+            ? rect.midY + (topInset - 24) / (2 * targetScale)
+            : rect.maxY + topInset / targetScale - bounds.height / (2 * targetScale)
+        let dest = CGPoint(x: centerX, y: centerY)
+
+        if graphSymbol != nil {
+            // leaving focus: the two views share no coordinates, so there is nothing sensible to fly through
+            stopAnimation()
+            graphSymbol = nil
+            center = dest
+            scale = targetScale
+            applySceneUpdate()
+        } else {
+            animateCamera(to: dest, scale: targetScale)
+        }
+        updateHUD()
     }
 
     private func clampScale(_ value: CGFloat) -> CGFloat {
@@ -898,6 +975,12 @@ final class Viewer: NSView {
                 return true
             }
             switch key {
+            case "n" where !reviewSteps.isEmpty:
+                stepReview(by: flags == .shift ? -1 : 1)
+                return true
+            case "p" where !reviewSteps.isEmpty:
+                stepReview(by: -1)
+                return true
             case "e" where graphSymbol != nil:
                 if flags == .shift { toggleAllFolds() } else { toggleFoldUnderPointer() }
                 return true

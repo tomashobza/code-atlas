@@ -164,6 +164,7 @@ extension AtlasIndex {
             }
         }
 
-        return AtlasIndex(files: visibleFiles, calls: filteredCalls, refs: filteredRefs)
+        let visibleSteps = review?.filter { visibleFilePaths.contains($0.file) }
+        return AtlasIndex(files: visibleFiles, calls: filteredCalls, refs: filteredRefs, review: visibleSteps)
     }
 }

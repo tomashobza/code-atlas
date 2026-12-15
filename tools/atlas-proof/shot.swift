@@ -2,7 +2,7 @@ import AppKit
 import SceneKit
 
 // Renders one frame of the real viewer to a PNG.
-// usage: shot <index.json> <out.png> [--focus <symbol-id>] [--expand <n>] [--at <symbol-or-file-id>] [--scale <s>]
+// usage: shot <index.json> <out.png> [--focus <symbol-id>] [--expand <n>] [--at <symbol-or-file-id>] [--scale <s>] [--step <n>]
 @main
 struct Shot {
     @MainActor
@@ -17,6 +17,7 @@ struct Shot {
         let focus = option("--focus")
         let expand = Int(option("--expand") ?? "0") ?? 0
         let at = option("--at")
+        let stepCount = Int(option("--step") ?? "0") ?? 0
         let scale = option("--scale").flatMap { Double($0) }
         guard args.count == 2 else { fatalError("usage: shot <index.json> <out.png> [options]") }
 
@@ -37,6 +38,12 @@ struct Shot {
         } else if let scale, focus == nil {
             viewer.setCamera(center: viewer.currentCenter, scale: CGFloat(scale))
         }
+        for _ in 0..<stepCount {
+            viewer.stepReview(by: 1)
+            let settle = Date(timeIntervalSinceNow: 0.5)
+            while Date() < settle { RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01)) }
+        }
+        if let step = viewer.currentReviewStep { print("step: \(step.title) +\(step.added) -\(step.removed) callers=\(step.callers)") }
         if let focus {
             viewer.openSymbolGraph(for: focus)
             viewer.cancelTransition()

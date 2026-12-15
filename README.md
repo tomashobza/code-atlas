@@ -18,6 +18,8 @@ To review a branch, add the ref it will merge into:
 
 That shows only what changed since the merge base, as an inline diff: added lines green, removed lines red above the lines that replaced them, and a `// ... N unchanged lines` fold where code was left out. A short changed function is shown whole; a long one keeps 12 lines around each change. Uncommitted and untracked files count as changes. Add `--all` to keep the whole repository, unfolded, with the diff marked in it. Deleted files and non-TS/JS files are not shown.
 
+In a diff, press `N` / `P` to walk the change one block at a time. The order is fixed: product code before tests, and a function before the functions that call it. The panel shows where you are (`3 / 41`), the block's added and removed lines, and how many uses it has outside the change. Up to 8 of those unchanged users per changed block are shown too, tinted blue, so clicking a changed function shows who depends on it. The same input always gives the same order and the same index, byte for byte.
+
 Pass any repository or subdirectory. The launcher installs the pinned parser dependencies on first use, takes a snapshot, then opens the viewer. Start with one package: fitting a monorepo puts a lot of files on one screen. Relaunch to pick up edits.
 
 - **Explore:** two-finger scroll to pan, pinch to zoom around the pointer. Code stays on the plane: colored strokes crossfade into glyphs. Directory, file and declaration labels stay screen-sized, and a breadcrumb identifies the current function. Folder tabs carry a folder icon and file count; individual files are sheets. Hover to see what the pointer is over and what clicking it will do.
