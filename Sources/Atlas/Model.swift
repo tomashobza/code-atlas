@@ -4,13 +4,32 @@ struct AtlasIndex: Codable {
     let files: [AtlasFile]
     let calls: [AtlasCall]
     var refs: [AtlasReference]? = nil
+    /// Diff mode: the changed blocks in the order they should be read.
+    var review: [AtlasReviewStep]? = nil
+}
+
+/// One stop of a review: a changed function, or a run of changed lines outside any function.
+struct AtlasReviewStep: Codable, Equatable {
+    /// Symbol id for a changed function, otherwise "<file>:<startLine>".
+    let id: String
+    let file: String
+    /// Display lines, 1-based inclusive.
+    let startLine, endLine: Int
+    let title: String
+    var symbol: String? = nil
+    let added, removed: Int
+    /// References to this block from code the change did not touch (not capped).
+    let callers: Int
 }
 struct AtlasFile: Codable {
     let path: String
     let lines: [String]
     let symbols: [AtlasSymbol]
-    /// Diff mode: one character per line, ' ' unchanged, '+' added, '-' removed (shown inline, not in the file).
+    /// Diff mode: one character per line. ' ' unchanged, '+' added, '-' removed (shown inline, not in the
+    /// file), '~' a fold standing in for unchanged lines, 'c' an unchanged block shown because it uses changed code.
     var diff: String? = nil
+    /// Diff mode: true when nothing in this file changed and it is only here for its 'c' blocks.
+    var context: Bool? = nil
     /// Diff mode: the line number each display line has in the real file, 0 for removed lines.
     var realLines: [Int]? = nil
 }
