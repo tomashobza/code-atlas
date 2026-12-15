@@ -1,0 +1,1164 @@
+import AppKit
+import CoreGraphics
+import Foundation
+import SceneKit
+
+final class AtlasScene {
+    let scene: SCNScene
+
+    // MARK: - Scene Graph
+
+    private let cameraNode: SCNNode
+    private let camera: SCNCamera
+    private let atlasRoot: SCNNode
+    private let graphRoot: SCNNode
+    private let atlasBackdropNode: SCNNode
+    private let atlasStripsRoot: SCNNode
+    private let atlasCallsRoot: SCNNode
+    private let stripMaterial: SCNMaterial
+    private let callMaterial: SCNMaterial
+    private let glyphMaterial: SCNMaterial
+    private let graphEdgesNode: SCNNode
+    private let graphFallbackNode: SCNNode
+
+    // MARK: - Layout Data (Pure Data, Built Once)
+
+    private let files: [FileLayout]
+    private let directories: [DirectoryLayout]
+    private let atlasBounds: CGRect
+    private let fileGrid: SpatialGrid
+    private let dirGrid: SpatialGrid
+    private let fileIndexByPath: [String: Int]
+    private let atlasSymbolPos: [String: CGPoint]
+
+    private let symbolGraph: SymbolGraphIndex
+    private var cachedNeighborhood: SymbolNeighborhood?
+
+    // MARK: - Runtime State & Bounded LRU Cache
+
+    private var hasUpdated = false
+    private var lastScale: CGFloat = 1.0
+    private var activeGraphSymbol: String?
+    private var lastRenderedGraphSymbol: String?
+    private var lastEdgeWidth: CGFloat = 0
+
+    private var activeAtlasKeys = Set<CacheKey>()
+    private var activeGraphKeys = Set<CacheKey>()
+    private var nodeCache: [CacheKey: SCNNode] = [:]
+    private var cacheBytes: [CacheKey: Int] = [:]
+    private var totalCacheBytes: Int = 0
+    private var cacheOrder: [CacheKey: UInt64] = [:]
+    private var cacheClock: UInt64 = 0
+    private var mapLabels: MapLabelsOverlay?
+
+    var cachedNodeCount: Int { nodeCache.count }
+    var cachedTextureBytes: Int { totalCacheBytes + GlyphAtlas.shared.textureBytes }
+
+    // MARK: - Typography & Layout Metrics
+
+    private static let charWidth: CGFloat = CodeLayoutMetrics.charWidth
+    private static let lineHeight: CGFloat = CodeLayoutMetrics.lineHeight
+    private static let fileHeaderHeight: CGFloat = CodeLayoutMetrics.fileHeaderHeight
+    private static let filePadding: CGFloat = CodeLayoutMetrics.filePadding
+    private static let codeLeftInset: CGFloat = CodeLayoutMetrics.codeLeftInset
+    private static let glyphChunkLines: Int = CodeLayoutMetrics.glyphChunkLines
+
+    // Semantic zoom thresholds (screen points per world unit)
+    private static let symbolScaleThreshold: CGFloat = 0.14
+    private static let sourceScaleThreshold: CGFloat = CodeLayoutMetrics.glyphFadeStart
+
+    // Culling / memory caps for large repos
+    private static let maxVisibleGlyphChunks = 120
+    private static let maxVisibleGraphNodes = 280
+    private static let maxVisibleGraphEdges = 1800
+    private static let maxCachedNodes = 360
+    private static let maxCacheBytes = 128 * 1024 * 1024
+
+    // MARK: - Init
+
+    init(index: AtlasIndex) {
+        self.scene = SCNScene()
+        self.scene.background.contents = Theme.bg
+
+        let cam = SCNCamera()
+        cam.usesOrthographicProjection = true
+        cam.projectionDirection = .vertical
+        cam.zNear = 1
+        cam.zFar = 500
+        cam.orthographicScale = 500
+        self.camera = cam
+
+        let camNode = SCNNode()
+        camNode.name = "camera"
+        camNode.camera = cam
+        camNode.position = SCNVector3(0, 0, 100)
+        self.cameraNode = camNode
+        self.scene.rootNode.addChildNode(camNode)
+
+        self.atlasRoot = SCNNode()
+        self.atlasRoot.name = "atlasRoot"
+        self.scene.rootNode.addChildNode(self.atlasRoot)
+
+        self.atlasBackdropNode = SCNNode()
+        self.atlasBackdropNode.name = "atlasBackdrop"
+        self.atlasRoot.addChildNode(self.atlasBackdropNode)
+
+        self.atlasStripsRoot = SCNNode()
+        self.atlasStripsRoot.name = "atlasStrips"
+        self.atlasRoot.addChildNode(self.atlasStripsRoot)
+
+        self.atlasCallsRoot = SCNNode()
+        self.atlasCallsRoot.name = "atlasCalls"
+        self.atlasCallsRoot.isHidden = true
+        self.atlasRoot.addChildNode(self.atlasCallsRoot)
+
+        self.graphRoot = SCNNode()
+        self.graphRoot.name = "graphRoot"
+        self.graphRoot.isHidden = true
+        self.scene.rootNode.addChildNode(self.graphRoot)
+
+        self.graphFallbackNode = SCNNode()
+        self.graphFallbackNode.position = SCNVector3(0, 0, 0.0)
+        self.graphFallbackNode.renderingOrder = -5
+        self.graphRoot.addChildNode(self.graphFallbackNode)
+
+        self.graphEdgesNode = SCNNode()
+        self.graphEdgesNode.position = SCNVector3(0, 0, 0.01)
+        self.graphEdgesNode.renderingOrder = 0
+        self.graphRoot.addChildNode(self.graphEdgesNode)
+
+        // Build pure-data layouts
+        let atlas = Self.buildAtlasLayout(index: index)
+        self.files = atlas.files
+        self.directories = atlas.directories
+        self.atlasBounds = atlas.bounds
+        self.fileGrid = atlas.fileGrid
+        self.dirGrid = atlas.dirGrid
+        self.fileIndexByPath = atlas.fileIndexByPath
+        self.atlasSymbolPos = atlas.symbolPositions
+
+        // Build persistent GPU geometry for all code strips, backdrops, symbol bars, and call highlights once
+        let dirQuads = atlas.directories.map { ($0.frame, Theme.rgbaFloat(Theme.dirFill)) }
+        let fileInputs = atlas.files.map { f -> PersistentCodeFileInput in
+            let symBars = f.symbols.map { sym -> (CGRect, SIMD4<Float>) in
+                let bar = CGRect(x: f.frame.minX + 2, y: sym.frame.minY, width: 3, height: sym.frame.height)
+                return (bar, Theme.rgbaFloat(sym.color.withAlphaComponent(0.70)))
+            }
+            var callRects: [CGRect] = []
+            for calls in f.callsByLine.values {
+                for c in calls { callRects.append(c.worldRect) }
+            }
+            return PersistentCodeFileInput(
+                frame: f.frame,
+                lines: f.lines,
+                accentColor: Theme.rgbaFloat(f.accentColor),
+                symbolBars: symBars,
+                callRects: callRects
+            )
+        }
+        let persistent = CodeAtlasGeometry.buildPersistentLayers(
+            directoryQuads: dirQuads,
+            files: fileInputs,
+            cardFill: Theme.rgbaFloat(Theme.cardFill),
+            cardHeaderFill: Theme.rgbaFloat(Theme.cardHeaderFill),
+            cardBorder: Theme.rgbaFloat(Theme.cardBorder),
+            callUnderlineColor: Theme.rgbaFloat(Theme.callUnderline)
+        )
+        for node in persistent.backdropNodes { self.atlasBackdropNode.addChildNode(node) }
+        for node in persistent.stripNodes { self.atlasStripsRoot.addChildNode(node) }
+        for node in persistent.callHighlightNodes { self.atlasCallsRoot.addChildNode(node) }
+        self.stripMaterial = persistent.stripMaterial
+        self.callMaterial = persistent.callMaterial
+        self.glyphMaterial = GlyphAtlas.shared.makeMaterial()
+
+        self.symbolGraph = SymbolGraphIndex(index: index)
+    }
+
+    // MARK: - Public Contract
+
+    func symbolNeighborhood(for symbolID: String) -> SymbolNeighborhood? {
+        neighborhood(for: symbolID)
+    }
+
+    func initialCamera(graphSymbol: String? = nil, viewport: CGSize) -> (CGPoint, CGFloat) {
+        let bounds: CGRect
+        if let graphSymbol {
+            bounds = neighborhood(for: graphSymbol)?.bounds ?? .zero
+        } else {
+            bounds = atlasBounds
+        }
+        guard !bounds.isEmpty, viewport.width > 0, viewport.height > 0 else {
+            return (.zero, 1.0)
+        }
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let margin: CGFloat = 0.88
+        let sx = (viewport.width * margin) / max(bounds.width, 1)
+        let sy = (viewport.height * margin) / max(bounds.height, 1)
+        let scale = max(1e-4, min(min(sx, sy), 1.4))
+        return (center, scale)
+    }
+
+    func update(center: CGPoint, scale: CGFloat, viewport: CGSize, graphSymbol: String? = nil) {
+        let safeScale = max(scale, 1e-4)
+        let safeW = max(viewport.width, 1)
+        let safeH = max(viewport.height, 1)
+
+        hasUpdated = true
+        lastScale = safeScale
+        activeGraphSymbol = graphSymbol
+        let isGraph = graphSymbol != nil
+
+        // note: disable implicit SceneKit animations so camera tracking is 1:1
+        SCNTransaction.begin()
+        SCNTransaction.disableActions = true
+        defer { SCNTransaction.commit() }
+
+        cameraNode.position = SCNVector3(Double(center.x), Double(center.y), 100.0)
+        camera.orthographicScale = Double(safeH / (2.0 * safeScale))
+
+        atlasRoot.isHidden = isGraph
+        graphRoot.isHidden = !isGraph
+
+        let worldW = safeW / safeScale
+        let worldH = safeH / safeScale
+        let padX = worldW * 0.18
+        let padY = worldH * 0.18
+        let visibleRect = CGRect(
+            x: center.x - worldW * 0.5 - padX,
+            y: center.y - worldH * 0.5 - padY,
+            width: worldW + padX * 2,
+            height: worldH + padY * 2
+        )
+
+        if let graphSymbol {
+            updateContextualGraph(symbolID: graphSymbol, visibleRect: visibleRect, center: center, scale: safeScale)
+        } else {
+            updateAtlas(visibleRect: visibleRect, center: center, scale: safeScale)
+        }
+
+        evictCacheIfNeeded()
+        updateMapLabels(
+            visibleRect: visibleRect,
+            center: center,
+            scale: safeScale,
+            viewport: CGSize(width: safeW, height: safeH),
+            graph: isGraph
+        )
+    }
+
+    func hitTarget(at world: CGPoint, graphSymbol: String? = nil) -> AtlasHitTarget? {
+        if let graphSymbol {
+            guard let id = neighborhood(for: graphSymbol)?.nodeID(at: world) else { return nil }
+            return .graphNode(id: id)
+        }
+
+        let candidates = fileGrid.query(point: world)
+        guard let fileIdx = candidates.first(where: { files[$0].frame.contains(world) }) else {
+            return nil
+        }
+        let file = files[fileIdx]
+
+        // 1. Source call hit testing (UTF-16 column spans on 1-based lines)
+        if !hasUpdated || lastScale >= Self.sourceScaleThreshold {
+            let topOfCode = file.frame.maxY - Self.fileHeaderHeight - Self.filePadding
+            let dy = topOfCode - world.y
+            if dy >= 0 {
+                let line = Int(floor(dy / Self.lineHeight)) + 1
+                if let calls = file.callsByLine[line] {
+                    for call in calls where call.worldRect.contains(world) {
+                        return .callSite(targetID: call.to)
+                    }
+                    // Small horizontal tolerance for comfortable clicking when no exact hit
+                    for call in calls where call.worldRect.insetBy(dx: -2, dy: -1).contains(world) {
+                        return .callSite(targetID: call.to)
+                    }
+                }
+            }
+        }
+
+        // 2. Innermost symbol hit testing
+        if !hasUpdated || lastScale >= Self.symbolScaleThreshold {
+            var best: SymbolLayout?
+            var bestSpan = Int.max
+            for sym in file.symbols where sym.frame.contains(world) {
+                let span = sym.endLine - sym.startLine
+                if span < bestSpan {
+                    bestSpan = span
+                    best = sym
+                }
+            }
+            if let best {
+                return .symbol(id: best.id)
+            }
+        }
+
+        // 3. File card hit
+        return .file(path: file.path)
+    }
+
+    func target(at world: CGPoint, graphSymbol: String? = nil) -> String? {
+        hitTarget(at: world, graphSymbol: graphSymbol)?.id
+    }
+
+    func position(of id: String, graphSymbol: String? = nil) -> CGPoint? {
+        if let graphSymbol {
+            return neighborhood(for: graphSymbol)?.position(of: id)
+        } else {
+            if let pt = atlasSymbolPos[id] { return pt }
+            if let idx = fileIndexByPath[id] {
+                let f = files[idx].frame
+                let jumpOffset = min(f.height * 0.5, 16 * Self.lineHeight)
+                return CGPoint(x: f.midX, y: f.maxY - jumpOffset)
+            }
+            return nil
+        }
+    }
+
+    private func neighborhood(for symbolID: String) -> SymbolNeighborhood? {
+        if let cached = cachedNeighborhood, cached.focusID == symbolID {
+            return cached
+        }
+        guard let built = symbolGraph.neighborhood(for: symbolID) else { return nil }
+        cachedNeighborhood = built
+        return built
+    }
+
+    // MARK: - Atlas Scene Update & Continuous GPU LOD
+
+    private func updateAtlas(visibleRect: CGRect, center: CGPoint, scale: CGFloat) {
+        let fadeStart = CodeLayoutMetrics.glyphFadeStart
+        let fadeEnd = CodeLayoutMetrics.glyphFadeEnd
+        let rawT = max(0, min(1, (scale - fadeStart) / (fadeEnd - fadeStart)))
+        let smoothT = rawT * rawT * (3 - 2 * rawT)
+
+        let stripAlpha = 1.0 - smoothT
+        let glyphAlpha = smoothT
+
+        stripMaterial.transparency = stripAlpha
+        atlasStripsRoot.isHidden = stripAlpha <= 0.005
+
+        callMaterial.transparency = glyphAlpha
+        atlasCallsRoot.isHidden = glyphAlpha <= 0.005
+
+        glyphMaterial.transparency = glyphAlpha
+
+        var nextActive = Set<CacheKey>()
+
+        if glyphAlpha > 0.005 {
+            let visibleFileIndices = fileGrid.query(rect: visibleRect)
+            let sortedFiles: [Int]
+            if visibleFileIndices.count > 48 {
+                sortedFiles = visibleFileIndices.sorted {
+                    distSq(files[$0].frame, center) < distSq(files[$1].frame, center)
+                }
+            } else {
+                sortedFiles = visibleFileIndices
+            }
+
+            var chunkCount = 0
+            for fIdx in sortedFiles {
+                if chunkCount >= Self.maxVisibleGlyphChunks { break }
+                let file = files[fIdx]
+                let topOfCode = file.frame.maxY - Self.fileHeaderHeight - Self.filePadding
+                let totalLines = max(1, file.lines.count)
+                let totalChunks = (totalLines + Self.glyphChunkLines - 1) / Self.glyphChunkLines
+
+                let firstVisibleLine = max(1, Int(floor((topOfCode - visibleRect.maxY) / Self.lineHeight)) + 1)
+                let lastVisibleLine = min(totalLines, Int(ceil((topOfCode - visibleRect.minY) / Self.lineHeight)) + 1)
+                if firstVisibleLine > lastVisibleLine { continue }
+
+                let firstChunk = max(0, (firstVisibleLine - 1) / Self.glyphChunkLines)
+                let lastChunk = min(totalChunks - 1, (lastVisibleLine - 1) / Self.glyphChunkLines)
+                let maxDrawCols = max(1, Int((file.frame.width - Self.codeLeftInset - Self.filePadding) / Self.charWidth))
+
+                for cIdx in firstChunk...lastChunk {
+                    if chunkCount >= Self.maxVisibleGlyphChunks { break }
+                    let startLine = cIdx * Self.glyphChunkLines + 1
+                    let endLine = min(totalLines, startLine + Self.glyphChunkLines - 1)
+                    let chunkH = CGFloat(endLine - startLine + 1) * Self.lineHeight
+                    let chunkY = topOfCode - CGFloat(startLine - 1) * Self.lineHeight - chunkH
+                    let chunkFrame = CGRect(x: file.frame.minX, y: chunkY, width: file.frame.width, height: chunkH)
+                    guard chunkFrame.intersects(visibleRect) else { continue }
+
+                    let key = CacheKey.atlasGlyphChunk(fIdx, cIdx)
+                    let node = cachedGlyphNode(for: key) {
+                        CodeAtlasGeometry.buildGlyphChunkNode(
+                            lines: file.lines,
+                            startLine: startLine,
+                            endLine: endLine,
+                            codeOriginX: file.frame.minX + Self.codeLeftInset,
+                            topOfCodeY: topOfCode,
+                            maxDrawCols: maxDrawCols,
+                            material: self.glyphMaterial
+                        )
+                    }
+                    if let node {
+                        chunkCount += 1
+                        nextActive.insert(key)
+                        if node.parent == nil { atlasRoot.addChildNode(node) }
+                    }
+                }
+            }
+        }
+
+        for oldKey in activeAtlasKeys where !nextActive.contains(oldKey) {
+            nodeCache[oldKey]?.removeFromParentNode()
+        }
+        activeAtlasKeys = nextActive
+    }
+
+    // MARK: - Contextual Graph Scene Update
+
+    private func updateContextualGraph(symbolID: String, visibleRect: CGRect, center: CGPoint, scale: CGFloat) {
+        guard let graph = neighborhood(for: symbolID) else {
+            for oldKey in activeGraphKeys {
+                nodeCache[oldKey]?.removeFromParentNode()
+            }
+            activeGraphKeys.removeAll()
+            graphFallbackNode.geometry = nil
+            graphEdgesNode.geometry = nil
+            lastRenderedGraphSymbol = nil
+            return
+        }
+
+        var nextActive = Set<CacheKey>()
+        var fallbackQuads: [(CGRect, NSColor)] = []
+        let drawTextured = 220 * scale >= 38
+        var texturedCount = 0
+
+        for nodeData in graph.nodes where nodeData.frame.intersects(visibleRect) {
+            if drawTextured && texturedCount < Self.maxVisibleGraphNodes {
+                texturedCount += 1
+                let key = CacheKey.graphNode(nodeData.id, nodeData.role)
+                nextActive.insert(key)
+                let scnNode = cachedNode(for: key) {
+                    SymbolGraphRenderer.makePlaneNode(
+                        frame: nodeData.frame,
+                        z: 0.03,
+                        renderingOrder: 5,
+                        image: SymbolGraphRenderer.renderNodeImage(node: nodeData)
+                    )
+                }
+                scnNode.position = SCNVector3(Double(nodeData.frame.midX), Double(nodeData.frame.midY), 0.03)
+                if scnNode.parent == nil { graphRoot.addChildNode(scnNode) }
+            } else {
+                fallbackQuads.append((nodeData.frame, Theme.cardFill))
+                let strip = CGRect(x: nodeData.frame.minX, y: nodeData.frame.minY, width: 6, height: nodeData.frame.height)
+                fallbackQuads.append((strip, nodeData.kindColor))
+            }
+        }
+
+        for oldKey in activeGraphKeys where !nextActive.contains(oldKey) {
+            nodeCache[oldKey]?.removeFromParentNode()
+        }
+        activeGraphKeys = nextActive
+
+        graphFallbackNode.geometry = fallbackQuads.isEmpty ? nil : SymbolGraphRenderer.makeBatchedQuadsGeometry(fallbackQuads)
+
+        let worldStroke = max(1.2, min(4.5, 1.8 / scale))
+        let quantizedWidth = (worldStroke * 4).rounded() / 4
+        if symbolID != lastRenderedGraphSymbol || abs(quantizedWidth - lastEdgeWidth) > 0.01 {
+            lastRenderedGraphSymbol = symbolID
+            lastEdgeWidth = quantizedWidth
+            if graph.edges.isEmpty {
+                graphEdgesNode.geometry = nil
+            } else {
+                graphEdgesNode.geometry = SymbolGraphRenderer.makeBatchedEdgesGeometry(
+                    edges: graph.edges,
+                    nodes: graph.nodes,
+                    width: quantizedWidth
+                )
+            }
+        }
+    }
+
+    // MARK: - LRU Cache
+
+    private func cachedGlyphNode(for key: CacheKey, create: () -> (node: SCNNode, bufferBytes: Int)?) -> SCNNode? {
+        cacheClock &+= 1
+        cacheOrder[key] = cacheClock
+        if let existing = nodeCache[key] {
+            return existing
+        }
+        guard let built = create() else { return nil }
+        nodeCache[key] = built.node
+        cacheBytes[key] = built.bufferBytes
+        totalCacheBytes += built.bufferBytes
+        return built.node
+    }
+
+    private func cachedNode(for key: CacheKey, create: () -> SCNNode) -> SCNNode {
+        cacheClock &+= 1
+        cacheOrder[key] = cacheClock
+        if let existing = nodeCache[key] {
+            return existing
+        }
+        let created = create()
+        let bytes = Self.estimatedTextureBytes(for: created)
+        nodeCache[key] = created
+        cacheBytes[key] = bytes
+        totalCacheBytes += bytes
+        return created
+    }
+
+    private func evictCacheIfNeeded() {
+        guard nodeCache.count > Self.maxCachedNodes || totalCacheBytes > Self.maxCacheBytes else { return }
+        let protected = (activeGraphSymbol != nil) ? activeGraphKeys : activeAtlasKeys
+        let evictable = nodeCache.keys
+            .filter { !protected.contains($0) }
+            .sorted { (cacheOrder[$0] ?? 0) < (cacheOrder[$1] ?? 0) }
+        for key in evictable {
+            guard nodeCache.count > Self.maxCachedNodes || totalCacheBytes > Self.maxCacheBytes else { break }
+            nodeCache[key]?.removeFromParentNode()
+            nodeCache.removeValue(forKey: key)
+            if let bytes = cacheBytes.removeValue(forKey: key) {
+                totalCacheBytes = max(0, totalCacheBytes - bytes)
+            }
+            cacheOrder.removeValue(forKey: key)
+            activeAtlasKeys.remove(key)
+            activeGraphKeys.remove(key)
+        }
+    }
+
+    private static func estimatedTextureBytes(for node: SCNNode) -> Int {
+        guard let contents = node.geometry?.firstMaterial?.diffuse.contents else { return 0 }
+        // note: SceneKit stores CGImage as Any; CFGetTypeID check is safe across bridged types
+        let cf = contents as AnyObject
+        guard CFGetTypeID(cf) == CGImage.typeID else { return 0 }
+        let img = unsafeDowncast(cf, to: CGImage.self)
+        return img.bytesPerRow * img.height
+    }
+
+    private func distSq(_ rect: CGRect, _ pt: CGPoint) -> CGFloat {
+        let dx = rect.midX - pt.x
+        let dy = rect.midY - pt.y
+        return dx * dx + dy * dy
+    }
+}
+
+// MARK: - Supporting Types
+
+private extension AtlasScene {
+    enum CacheKey: Hashable {
+        case atlasGlyphChunk(Int, Int)
+        case graphNode(String, SymbolGraphNode.Role)
+    }
+
+    struct CallSpan {
+        let to: String
+        let line: Int
+        let column: Int
+        let endColumn: Int
+        let worldRect: CGRect
+    }
+
+    struct SymbolLayout {
+        let id: String
+        let name: String
+        let kind: String
+        let startLine: Int
+        let endLine: Int
+        let frame: CGRect
+        let color: NSColor
+    }
+
+    struct FileLayout {
+        let path: String
+        let fileName: String
+        let directory: String
+        let lines: [String]
+        let symbols: [SymbolLayout]
+        let callsByLine: [Int: [CallSpan]]
+        let frame: CGRect
+        let accentColor: NSColor
+    }
+
+    struct DirectoryLayout {
+        let name: String
+        let fileCount: Int
+        let frame: CGRect
+        let headerFrame: CGRect
+    }
+
+    struct SpatialGrid {
+        private let cellSize: CGFloat
+        private var cells: [CellCoord: [Int]] = [:]
+        private var minCellX = Int.max
+        private var maxCellX = Int.min
+        private var minCellY = Int.max
+        private var maxCellY = Int.min
+
+        struct CellCoord: Hashable {
+            let x: Int
+            let y: Int
+        }
+
+        init(cellSize: CGFloat) {
+            self.cellSize = max(cellSize, 1)
+        }
+
+        mutating func insert(index: Int, rect: CGRect) {
+            guard !rect.isNull, !rect.isEmpty,
+                  rect.minX.isFinite, rect.maxX.isFinite, rect.minY.isFinite, rect.maxY.isFinite else { return }
+            let r = rect.standardized
+            let minX = Int(floor(r.minX / cellSize))
+            let maxX = Int(floor(r.maxX / cellSize))
+            let minY = Int(floor(r.minY / cellSize))
+            let maxY = Int(floor(r.maxY / cellSize))
+            minCellX = min(minCellX, minX)
+            maxCellX = max(maxCellX, maxX)
+            minCellY = min(minCellY, minY)
+            maxCellY = max(maxCellY, maxY)
+            for cx in minX...maxX {
+                for cy in minY...maxY {
+                    cells[CellCoord(x: cx, y: cy), default: []].append(index)
+                }
+            }
+        }
+
+        func query(point: CGPoint) -> [Int] {
+            guard !cells.isEmpty, point.x.isFinite, point.y.isFinite else { return [] }
+            let fx = floor(Double(point.x / cellSize))
+            let fy = floor(Double(point.y / cellSize))
+            guard fx >= Double(minCellX), fx <= Double(maxCellX),
+                  fy >= Double(minCellY), fy <= Double(maxCellY) else { return [] }
+            return cells[CellCoord(x: Int(fx), y: Int(fy))] ?? []
+        }
+
+        func query(rect: CGRect) -> [Int] {
+            guard !cells.isEmpty, !rect.isNull, !rect.isEmpty,
+                  !rect.origin.x.isNaN, !rect.origin.y.isNaN,
+                  !rect.size.width.isNaN, !rect.size.height.isNaN else { return [] }
+            let r = rect.standardized
+            // note: clamp in Double against populated grid bounds so huge/infinite viewports never overflow Int
+            let fMinX = max(Double(minCellX), floor(Double(r.minX / cellSize)))
+            let fMaxX = min(Double(maxCellX), floor(Double(r.maxX / cellSize)))
+            let fMinY = max(Double(minCellY), floor(Double(r.minY / cellSize)))
+            let fMaxY = min(Double(maxCellY), floor(Double(r.maxY / cellSize)))
+            guard fMinX <= fMaxX, fMinY <= fMaxY else { return [] }
+
+            let minX = Int(fMinX)
+            let maxX = Int(fMaxX)
+            let minY = Int(fMinY)
+            let maxY = Int(fMaxY)
+
+            let spanX = Double(maxX - minX) + 1.0
+            let spanY = Double(maxY - minY) + 1.0
+            if spanX * spanY > Double(cells.count) {
+                var seen = Set<Int>()
+                var result: [Int] = []
+                for (coord, bucket) in cells {
+                    if coord.x >= minX && coord.x <= maxX && coord.y >= minY && coord.y <= maxY {
+                        for idx in bucket where seen.insert(idx).inserted {
+                            result.append(idx)
+                        }
+                    }
+                }
+                return result
+            }
+
+            var seen = Set<Int>()
+            var result: [Int] = []
+            for cx in minX...maxX {
+                for cy in minY...maxY {
+                    guard let bucket = cells[CellCoord(x: cx, y: cy)] else { continue }
+                    for idx in bucket where seen.insert(idx).inserted {
+                        result.append(idx)
+                    }
+                }
+            }
+            return result
+        }
+    }
+}
+
+// MARK: - Atlas Layout Builder
+
+private extension AtlasScene {
+    struct AtlasBuildResult {
+        let files: [FileLayout]
+        let directories: [DirectoryLayout]
+        let bounds: CGRect
+        let fileGrid: SpatialGrid
+        let dirGrid: SpatialGrid
+        let fileIndexByPath: [String: Int]
+        let symbolPositions: [String: CGPoint]
+    }
+
+    static func buildAtlasLayout(index: AtlasIndex) -> AtlasBuildResult {
+        guard !index.files.isEmpty else {
+            return AtlasBuildResult(
+                files: [],
+                directories: [],
+                bounds: .zero,
+                fileGrid: SpatialGrid(cellSize: 800),
+                dirGrid: SpatialGrid(cellSize: 1200),
+                fileIndexByPath: [:],
+                symbolPositions: [:]
+            )
+        }
+
+        var callsByFile: [String: [AtlasCall]] = [:]
+        for call in index.calls {
+            callsByFile[call.file, default: []].append(call)
+        }
+
+        // Group files by parent directory
+        var grouped: [String: [AtlasFile]] = [:]
+        for file in index.files {
+            let dir = (file.path as NSString).deletingLastPathComponent
+            let key = dir.isEmpty ? "." : dir
+            grouped[key, default: []].append(file)
+        }
+        let sortedDirNames = grouped.keys.sorted()
+
+        struct PlacedDir {
+            let name: String
+            let size: CGSize
+            let localFiles: [(AtlasFile, CGRect)] // local coords: x >= 0, y <= 0 (top at 0)
+        }
+
+        let fileGapX: CGFloat = 14
+        let fileGapY: CGFloat = 16
+        let dirPad: CGFloat = 12
+        let dirHeaderH: CGFloat = 22
+        let isSingleDir = sortedDirNames.count == 1
+
+        var placedDirs: [PlacedDir] = []
+        placedDirs.reserveCapacity(sortedDirNames.count)
+
+        for dirName in sortedDirNames {
+            let dirFiles = (grouped[dirName] ?? []).sorted { $0.path < $1.path }
+            let colCount: Int
+            if isSingleDir {
+                colCount = max(1, min(14, Int(ceil(sqrt(Double(dirFiles.count) * 1.8)))))
+            } else {
+                colCount = max(1, min(6, Int(ceil(sqrt(Double(dirFiles.count))))))
+            }
+
+            // Compute compact size for each file card
+            let sizes: [CGSize] = dirFiles.map { f in
+                let maxCols = f.lines.reduce(0) { max($0, CodeLayoutMetrics.visualLength(of: $1)) }
+                let width = max(180, min(710, codeLeftInset + CGFloat(max(24, maxCols)) * charWidth + filePadding))
+                let height = fileHeaderHeight + filePadding * 2 + CGFloat(max(1, f.lines.count)) * lineHeight
+                return CGSize(width: width.rounded(.up), height: height.rounded(.up))
+            }
+
+            // Masonry column packing within directory (shortest column first)
+            var colHeights = Array(repeating: CGFloat(0), count: colCount)
+            var colWidths = Array(repeating: CGFloat(0), count: colCount)
+            var assignments: [(col: Int, topOffset: CGFloat, size: CGSize)] = []
+            assignments.reserveCapacity(dirFiles.count)
+
+            for sz in sizes {
+                var bestCol = 0
+                for c in 1..<colCount where colHeights[c] < colHeights[bestCol] {
+                    bestCol = c
+                }
+                let top = colHeights[bestCol]
+                assignments.append((bestCol, top, sz))
+                colHeights[bestCol] += sz.height + fileGapY
+                colWidths[bestCol] = max(colWidths[bestCol], sz.width)
+            }
+
+            var colX = Array(repeating: dirPad, count: colCount)
+            for c in 1..<colCount {
+                colX[c] = colX[c - 1] + colWidths[c - 1] + fileGapX
+            }
+
+            let contentW = colWidths.reduce(0, +) + CGFloat(max(0, colCount - 1)) * fileGapX
+            let contentH = max(0, (colHeights.max() ?? 0) - fileGapY)
+            let totalW = contentW + dirPad * 2
+            let totalH = dirHeaderH + dirPad + contentH + dirPad
+
+            var localFiles: [(AtlasFile, CGRect)] = []
+            localFiles.reserveCapacity(dirFiles.count)
+            for (i, f) in dirFiles.enumerated() {
+                let a = assignments[i]
+                let x = colX[a.col]
+                let topY = -(dirHeaderH + dirPad + a.topOffset)
+                let rect = CGRect(x: x, y: topY - a.size.height, width: a.size.width, height: a.size.height)
+                localFiles.append((f, rect))
+            }
+
+            placedDirs.append(PlacedDir(name: dirName, size: CGSize(width: totalW, height: totalH), localFiles: localFiles))
+        }
+
+        // Pack directories densely using a 2D skyline bin packer (~2.2:1 landscape target)
+        let dirGapX: CGFloat = 32
+        let dirGapY: CGFloat = 32
+        let totalArea = placedDirs.reduce(CGFloat(0)) { $0 + ($1.size.width + dirGapX) * ($1.size.height + dirGapY) }
+        let maxDirW = placedDirs.map(\.size.width).max() ?? 0
+        let targetWidth = max(1400, max(maxDirW + dirGapX, sqrt(totalArea * 2.2)))
+        var packer = SkylinePacker(targetWidth: targetWidth, gapX: dirGapX, gapY: dirGapY)
+
+        var finalFiles: [FileLayout] = []
+        var finalDirs: [DirectoryLayout] = []
+        var fileIndexByPath: [String: Int] = [:]
+        var symbolPositions: [String: CGPoint] = [:]
+        var fileGrid = SpatialGrid(cellSize: 900)
+        var dirGrid = SpatialGrid(cellSize: 1400)
+        var bounds = CGRect.null
+
+        for dir in placedDirs {
+            let origin = packer.place(size: dir.size)
+            let originX = origin.x
+            let originTopY = origin.y
+            let dirRect = CGRect(x: originX, y: originTopY - dir.size.height, width: dir.size.width, height: dir.size.height)
+            let headerRect = CGRect(x: originX, y: originTopY - dirHeaderH, width: min(dir.size.width, 760), height: dirHeaderH)
+
+            let dirIdx = finalDirs.count
+            finalDirs.append(DirectoryLayout(name: dir.name, fileCount: dir.localFiles.count, frame: dirRect, headerFrame: headerRect))
+            dirGrid.insert(index: dirIdx, rect: dirRect)
+            bounds = bounds.union(dirRect)
+
+            for (atlasFile, localRect) in dir.localFiles {
+                let worldRect = localRect.offsetBy(dx: originX, dy: originTopY)
+                let topOfCode = worldRect.maxY - fileHeaderHeight - filePadding
+                let lineCount = max(1, atlasFile.lines.count)
+
+                // Symbols positioned at their exact 1-based [startLine, endLine] range
+                let symbolLayouts: [SymbolLayout] = atlasFile.symbols.map { sym in
+                    let sLine = max(1, min(sym.startLine, lineCount))
+                    let eLine = max(sLine, min(sym.endLine, lineCount))
+                    let symTop = topOfCode - CGFloat(sLine - 1) * lineHeight
+                    let symBottom = topOfCode - CGFloat(eLine) * lineHeight
+                    let symRect = CGRect(
+                        x: worldRect.minX + 6,
+                        y: symBottom,
+                        width: worldRect.width - 12,
+                        height: max(lineHeight, symTop - symBottom)
+                    )
+                    // note: anchor jumps near the declaration (with upper context) while keeping short symbols centered
+                    let jumpOffset = min(symRect.height * 0.5, 14 * lineHeight)
+                    symbolPositions[sym.id] = CGPoint(x: symRect.midX, y: symTop - jumpOffset)
+                    return SymbolLayout(
+                        id: sym.id,
+                        name: sym.name,
+                        kind: sym.kind,
+                        startLine: sLine,
+                        endLine: eLine,
+                        frame: symRect,
+                        color: Theme.kindColor(sym.kind)
+                    )
+                }
+
+                // Call spans with visual-column-aligned world rects (matching tab expansion)
+                var callsMap: [Int: [CallSpan]] = [:]
+                for call in callsByFile[atlasFile.path] ?? [] {
+                    guard call.line >= 1, call.line <= lineCount else { continue }
+                    let lineText = atlasFile.lines.indices.contains(call.line - 1) ? atlasFile.lines[call.line - 1] : ""
+                    let utf16Len = lineText.utf16.count
+                    let col = max(0, min(call.column, utf16Len))
+                    let endCol = max(col + 1, min(max(call.endColumn, col + 1), max(utf16Len, col + 1)))
+                    let visStart = CodeLayoutMetrics.visualColumn(forUtf16Column: col, in: lineText)
+                    let visEnd = max(visStart + 1, CodeLayoutMetrics.visualColumn(forUtf16Column: endCol, in: lineText))
+
+                    let x0 = worldRect.minX + codeLeftInset + CGFloat(visStart) * charWidth
+                    let x1 = min(worldRect.maxX - filePadding, worldRect.minX + codeLeftInset + CGFloat(visEnd) * charWidth)
+                    let yTop = topOfCode - CGFloat(call.line - 1) * lineHeight
+                    let yBot = yTop - lineHeight
+                    let spanRect = CGRect(x: x0, y: yBot, width: max(charWidth, x1 - x0), height: lineHeight)
+
+                    callsMap[call.line, default: []].append(
+                        CallSpan(to: call.to, line: call.line, column: col, endColumn: endCol, worldRect: spanRect)
+                    )
+                }
+
+                let fileIdx = finalFiles.count
+                let fileName = (atlasFile.path as NSString).lastPathComponent
+                let fileLayout = FileLayout(
+                    path: atlasFile.path,
+                    fileName: fileName.isEmpty ? atlasFile.path : fileName,
+                    directory: dir.name,
+                    lines: atlasFile.lines,
+                    symbols: symbolLayouts,
+                    callsByLine: callsMap,
+                    frame: worldRect,
+                    accentColor: Theme.fileExtensionColor(atlasFile.path)
+                )
+                finalFiles.append(fileLayout)
+                fileIndexByPath[atlasFile.path] = fileIdx
+                fileGrid.insert(index: fileIdx, rect: worldRect)
+            }
+        }
+
+        // Re-center around origin for clean coordinates
+        if bounds.isNull { bounds = .zero }
+
+        return AtlasBuildResult(
+            files: finalFiles,
+            directories: finalDirs,
+            bounds: bounds,
+            fileGrid: fileGrid,
+            dirGrid: dirGrid,
+            fileIndexByPath: fileIndexByPath,
+            symbolPositions: symbolPositions
+        )
+    }
+}
+
+// MARK: - SceneKit Geometry Builders
+
+private extension AtlasScene {
+    static func makePlaneNode(frame: CGRect, z: CGFloat, renderingOrder: Int, image: CGImage?) -> SCNNode {
+        let plane = SCNPlane(width: frame.width, height: frame.height)
+        let mat = SCNMaterial()
+        mat.lightingModel = .constant
+        mat.diffuse.contents = image ?? Theme.cardFill
+        mat.diffuse.magnificationFilter = .linear
+        mat.diffuse.minificationFilter = .linear
+        mat.diffuse.mipFilter = .linear
+        mat.isDoubleSided = false
+        mat.writesToDepthBuffer = false
+        plane.firstMaterial = mat
+
+        let node = SCNNode(geometry: plane)
+        node.position = SCNVector3(Double(frame.midX), Double(frame.midY), Double(z))
+        node.renderingOrder = renderingOrder
+        return node
+    }
+
+    static func makeBatchedQuadsGeometry(_ quads: [(CGRect, NSColor)]) -> SCNGeometry {
+        var vertices: [SCNVector3] = []
+        var colors: [SIMD4<Float>] = []
+        var indices: [UInt32] = []
+        vertices.reserveCapacity(quads.count * 4)
+        colors.reserveCapacity(quads.count * 4)
+        indices.reserveCapacity(quads.count * 6)
+
+        for (rect, color) in quads {
+            let base = UInt32(vertices.count)
+            let rgba = Theme.rgbaFloat(color)
+            vertices.append(SCNVector3(Double(rect.minX), Double(rect.minY), 0))
+            vertices.append(SCNVector3(Double(rect.maxX), Double(rect.minY), 0))
+            vertices.append(SCNVector3(Double(rect.maxX), Double(rect.maxY), 0))
+            vertices.append(SCNVector3(Double(rect.minX), Double(rect.maxY), 0))
+            colors.append(rgba); colors.append(rgba); colors.append(rgba); colors.append(rgba)
+            indices.append(contentsOf: [base, base + 1, base + 2, base, base + 2, base + 3])
+        }
+
+        return makeColoredTrianglesGeometry(vertices: vertices, colors: colors, indices: indices)
+    }
+
+    static func makeColoredTrianglesGeometry(
+        vertices: [SCNVector3],
+        colors: [SIMD4<Float>],
+        indices: [UInt32]
+    ) -> SCNGeometry {
+        let vSource = SCNGeometrySource(vertices: vertices)
+        let colorData = colors.withUnsafeBufferPointer { Data(buffer: $0) }
+        let cSource = SCNGeometrySource(
+            data: colorData,
+            semantic: .color,
+            vectorCount: colors.count,
+            usesFloatComponents: true,
+            componentsPerVector: 4,
+            bytesPerComponent: MemoryLayout<Float>.size,
+            dataOffset: 0,
+            dataStride: MemoryLayout<SIMD4<Float>>.stride
+        )
+        let element = SCNGeometryElement(indices: indices, primitiveType: .triangles)
+        let geom = SCNGeometry(sources: [vSource, cSource], elements: [element])
+        let mat = SCNMaterial()
+        mat.lightingModel = .constant
+        mat.isDoubleSided = true
+        mat.writesToDepthBuffer = false
+        geom.firstMaterial = mat
+        return geom
+    }
+}
+
+// MARK: - Texture Renderers (Flipped Top-Down CGContext -> CGImage)
+
+private extension AtlasScene {
+    static func renderImage(size: CGSize, scale: CGFloat, draw: (CGContext, CGRect) -> Void) -> CGImage? {
+        // Clamp bitmap dimensions to stay well within Metal texture limits
+        let maxDim: CGFloat = 2048
+        let effectiveScale = min(scale, maxDim / max(size.width, 1), maxDim / max(size.height, 1))
+        let pixW = max(2, Int((size.width * effectiveScale).rounded(.up)))
+        let pixH = max(2, Int((size.height * effectiveScale).rounded(.up)))
+
+        guard let ctx = CGContext(
+            data: nil,
+            width: pixW,
+            height: pixH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+        ctx.setAllowsFontSmoothing(true)
+        ctx.setShouldSmoothFonts(true)
+
+        // Flip to top-left origin so y=0 maps to the top (+Y) of SCNPlane
+        ctx.scaleBy(x: CGFloat(pixW) / max(size.width, 1), y: CGFloat(pixH) / max(size.height, 1))
+        ctx.translateBy(x: 0, y: size.height)
+        ctx.scaleBy(x: 1, y: -1)
+
+        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: true)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsCtx
+        draw(ctx, CGRect(origin: .zero, size: size))
+        NSGraphicsContext.restoreGraphicsState()
+
+        return ctx.makeImage()
+    }
+}
+
+// MARK: - Palette
+
+private enum Theme {
+    static let bg = NSColor(srgbRed: 0.051, green: 0.067, blue: 0.090, alpha: 1.0)
+    static let dirFill = NSColor(srgbRed: 0.075, green: 0.098, blue: 0.137, alpha: 1.0)
+    static let dirLabel = NSColor(srgbRed: 0.56, green: 0.65, blue: 0.78, alpha: 1.0)
+    static let cardFill = NSColor(srgbRed: 0.090, green: 0.114, blue: 0.153, alpha: 1.0)
+    static let cardHeaderFill = NSColor(srgbRed: 0.118, green: 0.149, blue: 0.200, alpha: 1.0)
+    static let cardBorder = NSColor(srgbRed: 0.19, green: 0.24, blue: 0.31, alpha: 1.0)
+
+    static let primaryText = NSColor(srgbRed: 0.92, green: 0.95, blue: 0.98, alpha: 1.0)
+    static let mutedText = NSColor(srgbRed: 0.53, green: 0.58, blue: 0.66, alpha: 1.0)
+    static let gutterText = NSColor(srgbRed: 0.34, green: 0.39, blue: 0.47, alpha: 1.0)
+    static let gutterSeparator = NSColor(srgbRed: 0.15, green: 0.19, blue: 0.25, alpha: 1.0)
+
+    static let codeText = NSColor(srgbRed: 0.80, green: 0.84, blue: 0.89, alpha: 1.0)
+    static let codeKeyword = NSColor(srgbRed: 1.00, green: 0.48, blue: 0.45, alpha: 1.0)
+    static let codeString = NSColor(srgbRed: 0.65, green: 0.84, blue: 1.00, alpha: 1.0)
+    static let codeComment = NSColor(srgbRed: 0.44, green: 0.49, blue: 0.56, alpha: 1.0)
+    static let codeType = NSColor(srgbRed: 0.99, green: 0.76, blue: 0.45, alpha: 1.0)
+    static let codeNumber = NSColor(srgbRed: 0.47, green: 0.75, blue: 1.00, alpha: 1.0)
+
+    static let callPillFill = NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.16)
+    static let callUnderline = NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.85)
+
+    static func kindColor(_ kind: String) -> NSColor {
+        switch kind.lowercased() {
+        case "function", "func":
+            return NSColor(srgbRed: 0.35, green: 0.65, blue: 1.00, alpha: 1.0)
+        case "method":
+            return NSColor(srgbRed: 0.47, green: 0.78, blue: 0.99, alpha: 1.0)
+        case "class":
+            return NSColor(srgbRed: 0.82, green: 0.66, blue: 1.00, alpha: 1.0)
+        case "struct":
+            return NSColor(srgbRed: 0.25, green: 0.73, blue: 0.35, alpha: 1.0)
+        case "enum", "protocol", "interface", "trait":
+            return NSColor(srgbRed: 0.94, green: 0.55, blue: 0.25, alpha: 1.0)
+        default:
+            return NSColor(srgbRed: 0.58, green: 0.65, blue: 0.74, alpha: 1.0)
+        }
+    }
+
+    static func fileExtensionColor(_ path: String) -> NSColor {
+        switch (path as NSString).pathExtension.lowercased() {
+        case "swift": return NSColor(srgbRed: 0.98, green: 0.44, blue: 0.28, alpha: 1.0)
+        case "ts", "tsx": return NSColor(srgbRed: 0.24, green: 0.58, blue: 0.96, alpha: 1.0)
+        case "js", "jsx": return NSColor(srgbRed: 0.95, green: 0.80, blue: 0.28, alpha: 1.0)
+        case "py": return NSColor(srgbRed: 0.30, green: 0.76, blue: 0.46, alpha: 1.0)
+        case "rs": return NSColor(srgbRed: 0.88, green: 0.46, blue: 0.28, alpha: 1.0)
+        case "go": return NSColor(srgbRed: 0.22, green: 0.78, blue: 0.86, alpha: 1.0)
+        case "c", "h", "cpp", "hpp", "m", "mm": return NSColor(srgbRed: 0.56, green: 0.54, blue: 0.96, alpha: 1.0)
+        default: return fileTagColor(path)
+        }
+    }
+
+    static func fileTagColor(_ path: String) -> NSColor {
+        // Deterministic pleasant pastel hue per file
+        var hash: UInt64 = 14695981039346656037
+        for b in path.utf8 {
+            hash ^= UInt64(b)
+            hash &*= 1099511628211
+        }
+        let hue = CGFloat(hash % 360) / 360.0
+        return NSColor(calibratedHue: hue, saturation: 0.58, brightness: 0.92, alpha: 1.0)
+    }
+
+    static func rgbaFloat(_ color: NSColor) -> SIMD4<Float> {
+        let c = color.usingColorSpace(.sRGB) ?? color
+        return SIMD4<Float>(
+            Float(c.redComponent),
+            Float(c.greenComponent),
+            Float(c.blueComponent),
+            Float(c.alphaComponent)
+        )
+    }
+}
+
+// MARK: - Screen-Space Map Labels Integration
+
+private extension AtlasScene {
+    func updateMapLabels(
+        visibleRect: CGRect,
+        center: CGPoint,
+        scale: CGFloat,
+        viewport: CGSize,
+        graph: Bool
+    ) {
+        let overlay: MapLabelsOverlay
+        if let existing = mapLabels {
+            overlay = existing
+        } else {
+            var dirStats: [String: (symbols: Int, lines: Int)] = [:]
+            for f in files {
+                var acc = dirStats[f.directory] ?? (0, 0)
+                acc.symbols += f.symbols.count
+                acc.lines += f.lines.count
+                dirStats[f.directory] = acc
+            }
+            let dirInputs = directories.enumerated().map { idx, d in
+                let stats = dirStats[d.name] ?? (0, 0)
+                return MapLabelsOverlay.DirInput(
+                    index: idx,
+                    name: d.name,
+                    fileCount: d.fileCount,
+                    symbolCount: stats.symbols,
+                    totalLines: stats.lines,
+                    frame: d.frame
+                )
+            }
+            let fileInputs = files.enumerated().map { fIdx, f in
+                let callCount = f.callsByLine.values.reduce(0) { $0 + $1.count }
+                let symInputs = f.symbols.enumerated().map { sIdx, s in
+                    MapLabelsOverlay.SymbolInput(
+                        index: sIdx,
+                        name: s.name,
+                        kind: s.kind,
+                        startLine: s.startLine,
+                        endLine: s.endLine,
+                        frame: s.frame,
+                        color: s.color
+                    )
+                }
+                return MapLabelsOverlay.FileInput(
+                    index: fIdx,
+                    path: f.path,
+                    fileName: f.fileName,
+                    directory: f.directory,
+                    lineCount: f.lines.count,
+                    callCount: callCount,
+                    frame: f.frame,
+                    accentColor: f.accentColor,
+                    symbols: symInputs
+                )
+            }
+            overlay = MapLabelsOverlay(parentNode: atlasRoot, dirs: dirInputs, files: fileInputs)
+            mapLabels = overlay
+        }
+
+        let visibleDirs = graph ? [] : dirGrid.query(rect: visibleRect)
+        let visibleFiles = graph ? [] : fileGrid.query(rect: visibleRect)
+        overlay.update(
+            visibleDirIndices: visibleDirs,
+            visibleFileIndices: visibleFiles,
+            visibleRect: visibleRect,
+            center: center,
+            scale: scale,
+            viewport: viewport,
+            graph: graph
+        )
+    }
+}

@@ -1,0 +1,12 @@
+#!/bin/bash
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+if [[ $# != 1 || ! -d "$1" ]]; then echo 'Usage: ./atlas <repository-directory>' >&2; exit 2; fi
+root=$(cd -- "$1" && pwd)
+cd "$here"
+if [[ ! -d indexer/node_modules/oxc-parser ]]; then npm ci --prefix indexer; fi
+index=$(mktemp "${TMPDIR:-/tmp}/code-atlas.XXXXXXXX")
+trap 'rm -f "$index"' EXIT
+echo "Indexing $root" >&2
+node indexer/index.mjs "$root" > "$index"
+swift run -c release Atlas "$index"

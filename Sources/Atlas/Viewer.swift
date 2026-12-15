@@ -1,0 +1,777 @@
+import AppKit
+import SceneKit
+
+final class Viewer: NSView {
+    private struct CameraState: Equatable {
+        var center: CGPoint
+        var scale: CGFloat
+        var graphSymbol: String?
+    }
+
+    private struct CameraAnimation {
+        let fromCenter: CGPoint
+        let fromScale: CGFloat
+        let toCenter: CGPoint
+        let toScale: CGFloat
+        let startTime: CFTimeInterval
+        let duration: CFTimeInterval
+    }
+
+    private static let readingScale: CGFloat = 1.0
+    private static let defaultMinScale: CGFloat = 0.005
+    private static let maxScale: CGFloat = 8.0
+    private static let minGestureUpdateInterval: CFTimeInterval = 1.0 / 120.0
+    fileprivate static let clickThreshold: CGFloat = 4.0
+
+    private let atlasScene: AtlasScene
+    private let canvasView: AtlasSCNView
+    private let hudView: HUDContainerView
+
+    private let backButton: NSButton
+    private let forwardButton: NSButton
+    private let graphContextSeparator: NSView
+    private let graphContextButton: NSButton
+    private let zoomOutButton: NSButton
+    private let zoomResetButton: NSButton
+    private let zoomInButton: NSButton
+
+    private var center: CGPoint = .zero
+    private var scale: CGFloat = 1.0
+    private var minScale: CGFloat = Viewer.defaultMinScale
+    private var graphSymbol: String?
+    private var initializedCamera = false
+    private var lastViewport: CGSize = .zero
+
+    private var backStack: [CameraState] = []
+    private var forwardStack: [CameraState] = []
+
+    private var animation: CameraAnimation?
+    private var animationTimer: Timer?
+    private var ignoreMomentum = false
+
+    // Gesture coalescing state
+    private var needsSceneUpdate = false
+    private var coalesceTimer: Timer?
+    private var lastSceneUpdateTime: CFTimeInterval = 0
+    private var _sceneUpdateCount = 0
+
+    // Cached HUD state to avoid redundant AppKit invalidations during gestures
+    private var lastHUDZoomPercent: Int = -1
+    private var lastHUDBackEnabled: Bool?
+    private var lastHUDForwardEnabled: Bool?
+    private var lastHUDGraphSymbol: String? = "__uninitialized__"
+
+    init(index: AtlasIndex) {
+        self.atlasScene = AtlasScene(index: index)
+        self.canvasView = AtlasSCNView(
+            frame: .zero,
+            options: [SCNView.Option.preferredRenderingAPI.rawValue: SCNRenderingAPI.metal.rawValue]
+        )
+        self.hudView = HUDContainerView(frame: .zero)
+
+        self.backButton = Viewer.makeIconButton(symbol: "chevron.left", tooltip: "Jump Back (⌃O)")
+        self.forwardButton = Viewer.makeIconButton(symbol: "chevron.right", tooltip: "Jump Forward (⌃I)")
+        self.graphContextSeparator = Viewer.makeSeparator()
+        self.graphContextButton = NSButton(title: "", target: nil, action: nil)
+        self.zoomOutButton = Viewer.makeIconButton(symbol: "minus", tooltip: "Zoom Out (-)")
+        self.zoomResetButton = NSButton(title: "100%", target: nil, action: nil)
+        self.zoomInButton = Viewer.makeIconButton(symbol: "plus", tooltip: "Zoom In (+)")
+
+        super.init(frame: .zero)
+
+        setupCanvas()
+        setupHUD()
+        updateHUD()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        animationTimer?.invalidate()
+        coalesceTimer?.invalidate()
+    }
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        window?.makeFirstResponder(self)
+    }
+
+    override func layout() {
+        super.layout()
+        let size = bounds.size
+        guard size.width > 0, size.height > 0 else { return }
+
+        if !initializedCamera {
+            initializedCamera = true
+            lastViewport = size
+            let (initialCenter, initialScale) = atlasScene.initialCamera(graphSymbol: graphSymbol, viewport: size)
+            minScale = min(Self.defaultMinScale, initialScale * 0.5)
+            center = initialCenter
+            scale = clampScale(initialScale)
+            applySceneUpdate()
+        } else if size != lastViewport {
+            lastViewport = size
+            applySceneUpdate()
+        }
+    }
+
+    var scnView: SCNView { canvasView }
+    var currentCenter: CGPoint { center }
+    var currentScale: CGFloat { scale }
+    var focusedGraphSymbol: String? { graphSymbol }
+    var isShowingSymbolGraph: Bool { graphSymbol != nil }
+    var sceneUpdateCount: Int { _sceneUpdateCount }
+
+    // MARK: - Setup
+
+    private func setupCanvas() {
+        canvasView.translatesAutoresizingMaskIntoConstraints = false
+        canvasView.scene = atlasScene.scene
+        canvasView.pointOfView = atlasScene.scene.rootNode.childNode(withName: "camera", recursively: false)
+        canvasView.allowsCameraControl = false
+        canvasView.antialiasingMode = .multisampling4X
+        canvasView.rendersContinuously = false
+        canvasView.owner = self
+
+        addSubview(canvasView)
+        NSLayoutConstraint.activate([
+            canvasView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            canvasView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            canvasView.topAnchor.constraint(equalTo: topAnchor),
+            canvasView.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+    }
+
+    private func setupHUD() {
+        hudView.translatesAutoresizingMaskIntoConstraints = false
+        hudView.material = .hudWindow
+        hudView.blendingMode = .withinWindow
+        hudView.state = .active
+        hudView.wantsLayer = true
+        hudView.layer?.cornerRadius = 10
+        hudView.layer?.masksToBounds = true
+        hudView.layer?.borderWidth = 0.5
+        hudView.layer?.borderColor = NSColor.separatorColor.cgColor
+
+        backButton.target = self
+        backButton.action = #selector(jumpBackAction)
+
+        forwardButton.target = self
+        forwardButton.action = #selector(jumpForwardAction)
+
+        graphContextButton.bezelStyle = .recessed
+        graphContextButton.isBordered = false
+        graphContextButton.font = .systemFont(ofSize: 11, weight: .medium)
+        graphContextButton.target = self
+        graphContextButton.action = #selector(exitGraphAction)
+        graphContextButton.toolTip = "Return to Code Atlas (Esc)"
+        graphContextButton.refusesFirstResponder = true
+        graphContextButton.isHidden = true
+        graphContextSeparator.isHidden = true
+
+        zoomOutButton.target = self
+        zoomOutButton.action = #selector(zoomOutAction)
+
+        zoomResetButton.bezelStyle = .recessed
+        zoomResetButton.isBordered = false
+        zoomResetButton.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        zoomResetButton.target = self
+        zoomResetButton.action = #selector(resetViewAction)
+        zoomResetButton.toolTip = "Fit View (0)"
+        zoomResetButton.refusesFirstResponder = true
+        zoomResetButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+
+        zoomInButton.target = self
+        zoomInButton.action = #selector(zoomInAction)
+
+        let stack = NSStackView(views: [
+            backButton,
+            forwardButton,
+            graphContextSeparator,
+            graphContextButton,
+            Viewer.makeSeparator(),
+            zoomOutButton,
+            zoomResetButton,
+            zoomInButton,
+        ])
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 4
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        hudView.addSubview(stack)
+        addSubview(hudView)
+
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: hudView.leadingAnchor, constant: 8),
+            stack.trailingAnchor.constraint(equalTo: hudView.trailingAnchor, constant: -8),
+            stack.topAnchor.constraint(equalTo: hudView.topAnchor, constant: 6),
+            stack.bottomAnchor.constraint(equalTo: hudView.bottomAnchor, constant: -6),
+
+            hudView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            hudView.topAnchor.constraint(equalTo: topAnchor, constant: 12),
+        ])
+    }
+
+    private static func makeIconButton(symbol: String, tooltip: String) -> NSButton {
+        let button = NSButton(frame: .zero)
+        button.bezelStyle = .recessed
+        button.isBordered = false
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
+        button.imagePosition = .imageOnly
+        button.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+        button.toolTip = tooltip
+        button.refusesFirstResponder = true
+        button.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        button.heightAnchor.constraint(equalToConstant: 22).isActive = true
+        return button
+    }
+
+    private static func makeSeparator() -> NSView {
+        let sep = NSBox(frame: .zero)
+        sep.boxType = .separator
+        sep.translatesAutoresizingMaskIntoConstraints = false
+        sep.widthAnchor.constraint(equalToConstant: 1).isActive = true
+        sep.heightAnchor.constraint(equalToConstant: 16).isActive = true
+        return sep
+    }
+
+    // MARK: - Scene & HUD Sync (Coalesced for Gestures)
+
+    private func scheduleCoalescedSceneUpdate() {
+        needsSceneUpdate = true
+        guard coalesceTimer == nil else { return }
+
+        // note: coalesce rapid trackpad/drag bursts to at most one scene update per frame
+        let elapsed = CACurrentMediaTime() - lastSceneUpdateTime
+        let delay = max(0.004, Self.minGestureUpdateInterval - elapsed)
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            self?.flushPendingSceneUpdate()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        coalesceTimer = timer
+    }
+
+    func flushPendingSceneUpdate() {
+        coalesceTimer?.invalidate()
+        coalesceTimer = nil
+        guard needsSceneUpdate else { return }
+        applySceneUpdate()
+    }
+
+    private func applySceneUpdate() {
+        coalesceTimer?.invalidate()
+        coalesceTimer = nil
+        needsSceneUpdate = false
+
+        let viewport = bounds.size
+        guard viewport.width > 0, viewport.height > 0 else { return }
+
+        lastSceneUpdateTime = CACurrentMediaTime()
+        _sceneUpdateCount += 1
+        atlasScene.update(center: center, scale: scale, viewport: viewport, graphSymbol: graphSymbol)
+        updateHUD()
+    }
+
+    private func updateHUD() {
+        let canBack = !backStack.isEmpty
+        if lastHUDBackEnabled != canBack {
+            lastHUDBackEnabled = canBack
+            backButton.isEnabled = canBack
+        }
+
+        let canForward = !forwardStack.isEmpty
+        if lastHUDForwardEnabled != canForward {
+            lastHUDForwardEnabled = canForward
+            forwardButton.isEnabled = canForward
+        }
+
+        if lastHUDGraphSymbol != graphSymbol {
+            lastHUDGraphSymbol = graphSymbol
+            if let sym = graphSymbol {
+                let name = atlasScene.symbolNeighborhood(for: sym)?.focusName ?? sym
+                graphContextButton.title = "← \(name)"
+                graphContextButton.isHidden = false
+                graphContextSeparator.isHidden = false
+            } else {
+                graphContextButton.isHidden = true
+                graphContextSeparator.isHidden = true
+            }
+        }
+
+        let zoomPct = Int((scale * 100).rounded())
+        if lastHUDZoomPercent != zoomPct {
+            lastHUDZoomPercent = zoomPct
+            zoomResetButton.title = "\(zoomPct)%"
+        }
+    }
+
+    private func clampScale(_ value: CGFloat) -> CGFloat {
+        min(max(value, minScale), Self.maxScale)
+    }
+
+    func screenToWorld(_ point: CGPoint) -> CGPoint {
+        CGPoint(
+            x: center.x + (point.x - bounds.midX) / scale,
+            y: center.y + (point.y - bounds.midY) / scale
+        )
+    }
+
+    private func zoom(to newScale: CGFloat, around viewPoint: CGPoint, coalesced: Bool) {
+        let clamped = clampScale(newScale)
+        let worldPoint = screenToWorld(viewPoint)
+        scale = clamped
+        center = CGPoint(
+            x: worldPoint.x - (viewPoint.x - bounds.midX) / clamped,
+            y: worldPoint.y - (viewPoint.y - bounds.midY) / clamped
+        )
+        if coalesced {
+            scheduleCoalescedSceneUpdate()
+        } else {
+            applySceneUpdate()
+        }
+    }
+
+    // MARK: - Smooth Camera Animation
+
+    private func animateCamera(to targetCenter: CGPoint, scale targetScale: CGFloat, duration: CFTimeInterval = 0.35) {
+        stopAnimation()
+        ignoreMomentum = true
+
+        let clampedScale = clampScale(targetScale)
+        let dx = hypot(targetCenter.x - center.x, targetCenter.y - center.y)
+        let ds = abs(log(clampedScale / max(scale, 1e-6)))
+        if dx < 0.01, ds < 0.001 {
+            center = targetCenter
+            scale = clampedScale
+            applySceneUpdate()
+            return
+        }
+
+        animation = CameraAnimation(
+            fromCenter: center,
+            fromScale: scale,
+            toCenter: targetCenter,
+            toScale: clampedScale,
+            startTime: CACurrentMediaTime(),
+            duration: duration
+        )
+
+        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
+            self?.stepAnimation()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        animationTimer = timer
+    }
+
+    private func stepAnimation() {
+        guard let anim = animation else {
+            stopAnimation()
+            return
+        }
+
+        let elapsed = CACurrentMediaTime() - anim.startTime
+        let rawT = min(max(elapsed / anim.duration, 0), 1)
+        let t = rawT < 0.5
+            ? 4 * rawT * rawT * rawT
+            : 1 - pow(-2 * rawT + 2, 3) / 2
+
+        let logFrom = log(max(anim.fromScale, 1e-6))
+        let logTo = log(max(anim.toScale, 1e-6))
+        scale = exp(logFrom + (logTo - logFrom) * CGFloat(t))
+        center = CGPoint(
+            x: anim.fromCenter.x + (anim.toCenter.x - anim.fromCenter.x) * CGFloat(t),
+            y: anim.fromCenter.y + (anim.toCenter.y - anim.fromCenter.y) * CGFloat(t)
+        )
+        applySceneUpdate()
+
+        if rawT >= 1 {
+            center = anim.toCenter
+            scale = anim.toScale
+            stopAnimation()
+            applySceneUpdate()
+        }
+    }
+
+    private func stopAnimation() {
+        animationTimer?.invalidate()
+        animationTimer = nil
+        animation = nil
+    }
+
+    // MARK: - Jumps & Contextual Symbol Graph
+
+    private func currentCameraState() -> CameraState {
+        CameraState(center: center, scale: scale, graphSymbol: graphSymbol)
+    }
+
+    private func pushJumpOrigin() {
+        let state = currentCameraState()
+        if backStack.last != state {
+            backStack.append(state)
+            if backStack.count > 100 {
+                backStack.removeFirst(backStack.count - 100)
+            }
+        }
+        forwardStack.removeAll()
+    }
+
+    func openSymbolGraph(for symbolID: String) {
+        flushPendingSceneUpdate()
+        guard atlasScene.symbolNeighborhood(for: symbolID) != nil else { return }
+        pushJumpOrigin()
+        stopAnimation()
+        ignoreMomentum = true
+        graphSymbol = symbolID
+
+        if bounds.size.width > 0, bounds.size.height > 0 {
+            let (initialCenter, initialScale) = atlasScene.initialCamera(graphSymbol: symbolID, viewport: bounds.size)
+            minScale = min(minScale, initialScale * 0.5)
+            center = initialCenter
+            scale = clampScale(initialScale)
+            applySceneUpdate()
+        } else {
+            updateHUD()
+        }
+    }
+
+    private func exitSymbolGraph() {
+        guard let sym = graphSymbol else { return }
+        if let prev = backStack.last, prev.graphSymbol == nil {
+            jumpBack()
+            return
+        }
+        pushJumpOrigin()
+        stopAnimation()
+        ignoreMomentum = true
+        graphSymbol = nil
+        if let sourcePos = atlasScene.position(of: sym, graphSymbol: nil) {
+            center = sourcePos
+            scale = clampScale(Self.readingScale)
+        } else if bounds.size.width > 0, bounds.size.height > 0 {
+            let (initialCenter, initialScale) = atlasScene.initialCamera(graphSymbol: nil, viewport: bounds.size)
+            center = initialCenter
+            scale = clampScale(initialScale)
+        }
+        applySceneUpdate()
+    }
+
+    private func jumpToTarget(at viewPoint: CGPoint) {
+        flushPendingSceneUpdate()
+        let world = screenToWorld(viewPoint)
+        guard let hit = atlasScene.hitTarget(at: world, graphSymbol: graphSymbol) else { return }
+
+        switch hit {
+        case .callSite(let targetID):
+            guard let dest = atlasScene.position(of: targetID, graphSymbol: nil) else { return }
+            pushJumpOrigin()
+            animateCamera(to: dest, scale: max(scale, Self.readingScale))
+
+        case .symbol(let id):
+            openSymbolGraph(for: id)
+
+        case .file(let path):
+            guard let dest = atlasScene.position(of: path, graphSymbol: nil) else { return }
+            pushJumpOrigin()
+            animateCamera(to: dest, scale: max(scale, Self.readingScale))
+
+        case .graphNode(let id):
+            if let sourcePos = atlasScene.position(of: id, graphSymbol: nil) {
+                pushJumpOrigin()
+                stopAnimation()
+                ignoreMomentum = true
+                graphSymbol = nil
+                center = sourcePos
+                scale = clampScale(Self.readingScale)
+                applySceneUpdate()
+                return
+            }
+            guard let activeSym = graphSymbol,
+                  let graphPos = atlasScene.position(of: id, graphSymbol: activeSym) else { return }
+            pushJumpOrigin()
+            animateCamera(to: graphPos, scale: max(scale, Self.readingScale))
+        }
+    }
+
+    func jumpBack() {
+        flushPendingSceneUpdate()
+        guard let dest = backStack.popLast() else { return }
+        forwardStack.append(currentCameraState())
+        restoreExactCameraState(dest)
+    }
+
+    func jumpForward() {
+        flushPendingSceneUpdate()
+        guard let dest = forwardStack.popLast() else { return }
+        backStack.append(currentCameraState())
+        restoreExactCameraState(dest)
+    }
+
+    private func restoreExactCameraState(_ state: CameraState) {
+        if state.graphSymbol != graphSymbol {
+            stopAnimation()
+            ignoreMomentum = true
+            graphSymbol = state.graphSymbol
+            center = state.center
+            scale = clampScale(state.scale)
+            applySceneUpdate()
+            return
+        }
+        animateCamera(to: state.center, scale: state.scale)
+    }
+
+    private func resetView() {
+        flushPendingSceneUpdate()
+        let (initialCenter, initialScale) = atlasScene.initialCamera(graphSymbol: graphSymbol, viewport: bounds.size)
+        minScale = min(minScale, initialScale * 0.5)
+        animateCamera(to: initialCenter, scale: initialScale, duration: 0.3)
+    }
+
+    // MARK: - HUD Actions
+
+    @objc private func jumpBackAction() {
+        jumpBack()
+        window?.makeFirstResponder(self)
+    }
+
+    @objc private func jumpForwardAction() {
+        jumpForward()
+        window?.makeFirstResponder(self)
+    }
+
+    @objc private func exitGraphAction() {
+        exitSymbolGraph()
+        window?.makeFirstResponder(self)
+    }
+
+    @objc private func zoomOutAction() {
+        let baseScale = animation?.toScale ?? scale
+        animateCamera(to: animation?.toCenter ?? center, scale: baseScale / 1.4, duration: 0.2)
+        window?.makeFirstResponder(self)
+    }
+
+    @objc private func zoomInAction() {
+        let baseScale = animation?.toScale ?? scale
+        animateCamera(to: animation?.toCenter ?? center, scale: baseScale * 1.4, duration: 0.2)
+        window?.makeFirstResponder(self)
+    }
+
+    @objc private func resetViewAction() {
+        resetView()
+        window?.makeFirstResponder(self)
+    }
+
+    // MARK: - Keyboard
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if handleShortcut(event) { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if handleShortcut(event) { return }
+        super.keyDown(with: event)
+    }
+
+    private func handleShortcut(_ event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+
+        // note: Ctrl-I is ASCII Tab; handling in performKeyEquivalent prevents AppKit key-view-loop interception
+        if flags == .control {
+            if key == "o" || event.keyCode == 31 {
+                jumpBack()
+                return true
+            }
+            if key == "i" || event.keyCode == 34 {
+                jumpForward()
+                return true
+            }
+        }
+
+        if flags == .command {
+            switch key {
+            case "[":
+                jumpBack()
+                return true
+            case "]":
+                jumpForward()
+                return true
+            case "0":
+                resetView()
+                return true
+            case "1":
+                animateCamera(to: center, scale: Self.readingScale, duration: 0.25)
+                return true
+            case "=", "+":
+                zoomInAction()
+                return true
+            case "-":
+                zoomOutAction()
+                return true
+            default:
+                return false
+            }
+        }
+
+        if flags.isEmpty || flags == .shift {
+            if event.keyCode == 53, graphSymbol != nil {
+                exitSymbolGraph()
+                return true
+            }
+            switch key {
+            case "0":
+                resetView()
+                return true
+            case "1":
+                animateCamera(to: center, scale: Self.readingScale, duration: 0.25)
+                return true
+            case "=", "+":
+                zoomInAction()
+                return true
+            case "-":
+                zoomOutAction()
+                return true
+            default:
+                return false
+            }
+        }
+
+        return false
+    }
+
+    // MARK: - Canvas Input (called by AtlasSCNView only)
+
+    fileprivate func handleScrollWheel(_ event: NSEvent) {
+        if event.momentumPhase.isEmpty {
+            ignoreMomentum = false
+            stopAnimation()
+        } else if ignoreMomentum {
+            return
+        }
+
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags.contains(.command) || flags.contains(.option) {
+            let factor = exp(event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 0.01 : 0.1))
+            let loc = convert(event.locationInWindow, from: nil)
+            zoom(to: scale * factor, around: loc, coalesced: true)
+            return
+        }
+
+        let mult: CGFloat = event.hasPreciseScrollingDeltas ? 1.0 : 14.0
+        let dx = event.scrollingDeltaX * mult
+        let dy = event.scrollingDeltaY * mult
+        center.x -= dx / scale
+        center.y += dy / scale
+        scheduleCoalescedSceneUpdate()
+    }
+
+    fileprivate func handleMagnify(_ event: NSEvent) {
+        ignoreMomentum = true
+        stopAnimation()
+        let factor = max(0.1, 1.0 + event.magnification)
+        let loc = convert(event.locationInWindow, from: nil)
+        zoom(to: scale * factor, around: loc, coalesced: true)
+    }
+
+    fileprivate func handleSmartMagnify(_ event: NSEvent) {
+        flushPendingSceneUpdate()
+        let loc = convert(event.locationInWindow, from: nil)
+        let world = screenToWorld(loc)
+        let nearReading = abs(scale - Self.readingScale) / Self.readingScale < 0.2
+        if nearReading {
+            resetView()
+        } else {
+            animateCamera(to: world, scale: Self.readingScale, duration: 0.3)
+        }
+    }
+
+    fileprivate func handleSwipe(_ event: NSEvent) {
+        if event.deltaX > 0 {
+            jumpBack()
+        } else if event.deltaX < 0 {
+            jumpForward()
+        }
+    }
+
+    func handleDragDelta(_ delta: CGPoint) {
+        ignoreMomentum = true
+        stopAnimation()
+        center.x -= delta.x / scale
+        center.y -= delta.y / scale
+        scheduleCoalescedSceneUpdate()
+    }
+
+    func handleClick(at viewPoint: CGPoint) {
+        window?.makeFirstResponder(self)
+        jumpToTarget(at: viewPoint)
+    }
+}
+
+// note: canvas handles pointer/trackpad events as a sibling behind HUD so HUD never loses events
+private final class AtlasSCNView: SCNView {
+    weak var owner: Viewer?
+    private var dragStart: CGPoint?
+    private var lastDragPoint: CGPoint?
+    private var didDrag = false
+
+    override func scrollWheel(with event: NSEvent) {
+        owner?.handleScrollWheel(event)
+    }
+
+    override func magnify(with event: NSEvent) {
+        owner?.handleMagnify(event)
+    }
+
+    override func smartMagnify(with event: NSEvent) {
+        owner?.handleSmartMagnify(event)
+    }
+
+    override func swipe(with event: NSEvent) {
+        owner?.handleSwipe(event)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let loc = convert(event.locationInWindow, from: nil)
+        dragStart = loc
+        lastDragPoint = loc
+        didDrag = false
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let start = dragStart, let last = lastDragPoint else { return }
+        let loc = convert(event.locationInWindow, from: nil)
+        if !didDrag && hypot(loc.x - start.x, loc.y - start.y) >= Viewer.clickThreshold {
+            didDrag = true
+        }
+        if didDrag {
+            owner?.handleDragDelta(CGPoint(x: loc.x - last.x, y: loc.y - last.y))
+        }
+        lastDragPoint = loc
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        defer {
+            dragStart = nil
+            lastDragPoint = nil
+            didDrag = false
+        }
+        guard !didDrag else { return }
+        let loc = convert(event.locationInWindow, from: nil)
+        owner?.handleClick(at: loc)
+    }
+}
+
+// note: swallows trackpad/mouse events over the HUD overlay so they never bubble to canvas/window
+private final class HUDContainerView: NSVisualEffectView {
+    override func scrollWheel(with event: NSEvent) {}
+    override func magnify(with event: NSEvent) {}
+    override func smartMagnify(with event: NSEvent) {}
+    override func swipe(with event: NSEvent) {}
+    override func mouseDown(with event: NSEvent) {}
+}
