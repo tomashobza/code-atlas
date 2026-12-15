@@ -415,7 +415,7 @@ struct SymbolGraphIndex {
                     frame: rect,
                     line: ref.line,
                     excerpt: excerpt,
-                    badgeText: isTopLevel ? "top-level" : "ref",
+                    badgeText: ref.inferred == true ? "name match" : (isTopLevel ? "top-level" : "ref"),
                     sourceBlock: block
                 )
                 nodes.append(node)
@@ -454,7 +454,9 @@ struct SymbolGraphIndex {
             let trimmed = rawTrimmedLine(file: ref.file, line: ref.line) ?? ""
             let isImport = ref.from == nil && (trimmed.hasPrefix("import ") || trimmed.hasPrefix("import{") || trimmed.hasPrefix("import*"))
             let tier: Int
-            if ref.from != nil {
+            if ref.inferred == true {
+                tier = 4
+            } else if ref.from != nil {
                 tier = ref.file == focusFile ? 1 : 0
             } else {
                 tier = isImport ? 3 : 2
@@ -1036,8 +1038,9 @@ struct SymbolGraphIndex {
         colGap: CGFloat,
         subColGap: CGFloat,
         rowGap: CGFloat,
-        maxSingleColCount: Int = 4,
-        maxSingleColHeight: CGFloat = 900,
+        maxSingleColCount: Int = 12,
+        // note: one column this tall still fits a laptop window at a scale where glyphs are readable
+        maxSingleColHeight: CGFloat = 1300,
         maxPerColumn: Int = 12
     ) -> [CGRect] {
         guard !sizes.isEmpty else { return [] }

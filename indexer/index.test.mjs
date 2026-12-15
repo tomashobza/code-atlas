@@ -591,3 +591,26 @@ test("shadowing: no false edges to shadowed values, hoisted vars, catch params, 
     ["shadow.ts#catchShadow.err"]
   );
 });
+
+test("unknown receivers match members by name, marked inferred; exact resolution is not", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "atlas-infer-"));
+  fs.writeFileSync(
+    path.join(root, "a.ts"),
+    [
+      "export class Engine {",
+      "  createInstance() { return this.helper(); }",
+      "  helper() { return 1; }",
+      "  get() { return 2; }",
+      "}",
+      "export function use(stub: any) {",
+      "  stub.createInstance();",
+      "  stub.get();",
+      "}",
+    ].join("\n")
+  );
+  const { refs } = indexDirectory(root);
+  const to = (id) => refs.filter((r) => r.to === id);
+  assert.deepEqual(to("a.ts#Engine.createInstance").map((r) => [r.line, r.inferred]), [[7, true]]);
+  assert.deepEqual(to("a.ts#Engine.helper").map((r) => [r.line, r.inferred]), [[2, undefined]]);
+  assert.equal(to("a.ts#Engine.get").length, 0);
+});

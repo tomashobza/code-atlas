@@ -48,6 +48,13 @@ const TYPE_ONLY_KEYS = new Set([
 ]);
 
 const CALLABLE_KINDS = new Set(["function", "method", "class"]);
+const MAX_NAME_MATCH_CANDIDATES = 8;
+const COMMON_MEMBER_NAMES = new Set(
+  ("constructor length name id type value key data then catch finally get set has add delete clear " +
+    "map filter forEach reduce find some every includes push pop shift slice join keys values entries " +
+    "toString toJSON valueOf call apply bind json text status message error log warn info debug " +
+    "fetch run start stop init close open read write send next size get put list").split(" ")
+);
 
 function isSkippedFile(name) {
   if (SKIP_FILE_RE.test(name)) return true;
@@ -1053,6 +1060,16 @@ export function indexDirectory(rootDir) {
   const calls = [];
   const refs = [];
 
+  const membersByName = new Map();
+  for (const members of allClassMembers.values()) {
+    for (const map of [members.instance, members.static]) {
+      for (const [name, id] of map) {
+        if (!membersByName.has(name)) membersByName.set(name, []);
+        membersByName.get(name).push(id);
+      }
+    }
+  }
+
   for (const fileData of fileDataMap.values()) {
     collectFileRefsAndCalls(
       fileData,
@@ -1061,7 +1078,8 @@ export function indexDirectory(rootDir) {
       allClassMembers,
       allSymbolKinds,
       calls,
-      refs
+      refs,
+      membersByName
     );
   }
 
@@ -1103,7 +1121,8 @@ function collectFileRefsAndCalls(
   allClassMembers,
   allSymbolKinds,
   calls,
-  refs
+  refs,
+  membersByName
 ) {
   const { relPath, source, tokenSpan, program, nodeToSymbol, importBindings } =
     fileData;
@@ -1233,7 +1252,7 @@ function collectFileRefsAndCalls(
     });
   }
 
-  function emitRef(from, to, spanNode) {
+  function emitRef(from, to, spanNode, inferred = false) {
     const span = nameTokenSpan(spanNode, source, tokenSpan) ??
       tokenSpan(spanNode.start, spanNode.end);
     const key = `${span.line}:${span.column}:${span.endColumn}:${to}`;
@@ -1246,7 +1265,16 @@ function collectFileRefsAndCalls(
       line: span.line,
       column: span.column,
       endColumn: span.endColumn,
+      ...(inferred ? { inferred: true } : {}),
     });
+  }
+
+  // note: without a type checker a receiver's class is unknown, so `x.name` is matched by member name.
+  function emitMemberNameMatches(from, propName, spanNode) {
+    if (COMMON_MEMBER_NAMES.has(propName)) return;
+    const candidates = membersByName.get(propName);
+    if (!candidates || candidates.length > MAX_NAME_MATCH_CANDIDATES) return;
+    for (const id of candidates) emitRef(from, id, spanNode, true);
   }
 
   function resolveQualifiedName(qNode, ns, enclosingSymbolId) {
@@ -1649,23 +1677,25 @@ function collectFileRefsAndCalls(
               : null;
         if (propName) {
           const obj = unwrapExpr(node.object);
+          let targetId = null;
+          let isNamespace = false;
           if (obj?.type === "ThisExpression" && thisCtx) {
             const members = allClassMembers.get(thisCtx.classId);
             const map = thisCtx.isStatic ? members?.static : members?.instance;
-            const targetId = map?.get(propName);
-            if (targetId) emitRef(enclosingSymbolId, targetId, node.property);
+            targetId = map?.get(propName);
           } else if (obj?.type === "Identifier") {
             const binding = lookupValue(obj.name);
             if (binding?.kind === "namespace") {
-              const targetId = resolveExport(binding.targetFile, propName, "value");
-              if (targetId) emitRef(enclosingSymbolId, targetId, node.property);
+              isNamespace = true;
+              targetId = resolveExport(binding.targetFile, propName, "value");
             } else {
               const ownerId = resolveBindingToSymbolId(binding, "value");
               const members = ownerId ? allClassMembers.get(ownerId) : null;
-              const targetId = members?.static.get(propName);
-              if (targetId) emitRef(enclosingSymbolId, targetId, node.property);
+              targetId = members?.static.get(propName);
             }
           }
+          if (targetId) emitRef(enclosingSymbolId, targetId, node.property);
+          else if (!isNamespace) emitMemberNameMatches(enclosingSymbolId, propName, node.property);
         }
       }
       return;

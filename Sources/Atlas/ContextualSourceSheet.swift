@@ -63,6 +63,8 @@ struct ContextualSourceSheetLayout: Equatable {
 }
 
 enum ContextualSourceSheetRenderer {
+    // note: sheets must draw above every atlas layer and map label while both are on screen mid-transition
+    private static let sheetOrderBase = 40
     static let backdropNodeName = "sheetBackdrop"
     static let stripsNodeName = "sheetStrips"
     static let glyphsNodeName = "sheetGlyphs"
@@ -134,6 +136,7 @@ enum ContextualSourceSheetRenderer {
         // 1. Sheet backdrop, exact highlight line wash + gutter pip, role accent bar, and crisp borders
         if let backdrop = buildBackdropNode(layout: layout, role: role) {
             backdrop.node.name = backdropNodeName
+            backdrop.node.renderingOrder += sheetOrderBase
             root.addChildNode(backdrop.node)
             totalBytes += backdrop.bytes
         }
@@ -141,6 +144,7 @@ enum ContextualSourceSheetRenderer {
         // 2. Persistent syntax-colored code strips for far zoom (crossfades with glyphs)
         if let strips = buildStripNode(layout: layout, lines: source.lines, material: stripMaterial) {
             strips.node.name = stripsNodeName
+            strips.node.renderingOrder += sheetOrderBase
             root.addChildNode(strips.node)
             totalBytes += strips.bytes
         }
@@ -161,6 +165,7 @@ enum ContextualSourceSheetRenderer {
                     material: glyphMaterial
                 ) {
                     built.node.name = glyphsNodeName
+                    built.node.renderingOrder += sheetOrderBase
                     root.addChildNode(built.node)
                     totalBytes += built.bufferBytes
                 }
@@ -177,6 +182,7 @@ enum ContextualSourceSheetRenderer {
             rightTag: rightTag
         ) {
             header.node.name = headerNodeName
+            header.node.renderingOrder += sheetOrderBase
             root.addChildNode(header.node)
             totalBytes += header.bytes
         }

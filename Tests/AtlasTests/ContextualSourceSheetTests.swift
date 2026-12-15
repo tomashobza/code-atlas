@@ -186,7 +186,8 @@ struct ContextualSourceSheetTests {
         #expect(headerNodes.count == neighborhood.nodes.count)
 
         // Mid crossfade zoom: both strips and glyphs partially visible
-        let midScale = (CodeLayoutMetrics.glyphFadeStart + CodeLayoutMetrics.glyphFadeEnd) * 0.5
+        // note: focus sheets switch to glyphs 1.35x earlier than the atlas
+        let midScale = (CodeLayoutMetrics.glyphFadeStart + CodeLayoutMetrics.glyphFadeEnd) * 0.5 / 1.35
         atlasScene.update(center: fitCenter, scale: midScale, viewport: viewport, graphSymbol: symbolID)
         let midStripAlpha = stripNodesFar[0].geometry?.firstMaterial?.transparency ?? 0
         let midGlyphAlpha = glyphNodesFar[0].geometry?.firstMaterial?.transparency ?? 0

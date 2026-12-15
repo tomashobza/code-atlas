@@ -209,6 +209,27 @@ final class AtlasScene {
         return (center, scale)
     }
 
+    /// Atlas-to-focus blend: 0 shows the atlas as seen from `atlasCenter`/`atlasScale`, 1 the settled neighborhood.
+    struct FocusTransition {
+        let atlasCenter: CGPoint
+        let atlasScale: CGFloat
+        var progress: CGFloat
+        var dissolveOnly = false
+    }
+    var focusTransition: FocusTransition?
+
+    private static func smoothstep(_ a: CGFloat, _ b: CGFloat, _ x: CGFloat) -> CGFloat {
+        let t = max(0, min(1, (x - a) / (b - a)))
+        return t * t * (3 - 2 * t)
+    }
+
+    // note: ease-out with ~3% overshoot so blocks settle instead of stopping dead
+    private static func settleEase(_ t: CGFloat) -> CGFloat {
+        let c: CGFloat = 0.9
+        let u = t - 1
+        return 1 + (c + 1) * u * u * u + c * u * u
+    }
+
     func update(center: CGPoint, scale: CGFloat, viewport: CGSize, graphSymbol: String? = nil) {
         let safeScale = max(scale, 1e-4)
         let safeW = max(viewport.width, 1)
@@ -227,8 +248,21 @@ final class AtlasScene {
         cameraNode.position = SCNVector3(Double(center.x), Double(center.y), 100.0)
         camera.orthographicScale = Double(safeH / (2.0 * safeScale))
 
-        atlasRoot.isHidden = isGraph
+        let transition = isGraph ? focusTransition : nil
+        atlasRoot.isHidden = isGraph && transition == nil
         graphRoot.isHidden = !isGraph
+        if let tr = transition {
+            // The camera sits in neighborhood space, so the atlas is re-posed to look as it did before the click.
+            let k = tr.atlasScale / safeScale
+            atlasRoot.scale = SCNVector3(Double(k), Double(k), 1)
+            atlasRoot.position = SCNVector3(
+                Double(center.x - tr.atlasCenter.x * k), Double(center.y - tr.atlasCenter.y * k), 0)
+            atlasRoot.opacity = 1 - Self.smoothstep(0, 0.6, tr.progress)
+        } else {
+            atlasRoot.scale = SCNVector3(1, 1, 1)
+            atlasRoot.position = SCNVector3(0, 0, 0)
+            atlasRoot.opacity = 1
+        }
 
         let worldW = safeW / safeScale
         let worldH = safeH / safeScale
@@ -241,19 +275,35 @@ final class AtlasScene {
             height: worldH + padY * 2
         )
 
+        let viewRect = CGRect(x: center.x - worldW * 0.5, y: center.y - worldH * 0.5, width: worldW, height: worldH)
         if let graphSymbol {
-            updateContextualGraph(symbolID: graphSymbol, visibleRect: visibleRect, center: center, scale: safeScale)
+            updateContextualGraph(
+                symbolID: graphSymbol, visibleRect: visibleRect, viewRect: viewRect,
+                center: center, scale: safeScale, transition: transition)
         } else {
             updateAtlas(visibleRect: visibleRect, center: center, scale: safeScale)
         }
 
+        var labelRect = visibleRect
+        var labelCenter = center
+        var labelScale = safeScale
+        if let tr = transition {
+            let aw = safeW / tr.atlasScale
+            let ah = safeH / tr.atlasScale
+            labelRect = CGRect(
+                x: tr.atlasCenter.x - aw * 0.68, y: tr.atlasCenter.y - ah * 0.68, width: aw * 1.36, height: ah * 1.36)
+            labelCenter = tr.atlasCenter
+            labelScale = tr.atlasScale
+            updateAtlas(visibleRect: labelRect, center: labelCenter, scale: labelScale)
+        }
+
         evictCacheIfNeeded()
         updateMapLabels(
-            visibleRect: visibleRect,
-            center: center,
-            scale: safeScale,
+            visibleRect: labelRect,
+            center: labelCenter,
+            scale: labelScale,
             viewport: CGSize(width: safeW, height: safeH),
-            graph: isGraph
+            graph: isGraph && transition == nil
         )
     }
 
@@ -674,7 +724,31 @@ final class AtlasScene {
 
     // MARK: - Contextual Graph Scene Update
 
-    private func updateContextualGraph(symbolID: String, visibleRect: CGRect, center: CGPoint, scale: CGFloat) {
+    /// Where a focus sheet sits at progress 0: over its real block in the (re-posed) atlas, or just past the
+    /// viewport edge in that block's direction when the block is off screen.
+    private func transitionStart(
+        for block: AtlasSourceBlock, frame: CGRect, viewRect: CGRect, center: CGPoint, k: CGFloat,
+        atlasCenter: CGPoint
+    ) -> CGPoint? {
+        guard let fileIdx = fileIndexByPath[block.file] else { return nil }
+        let file = files[fileIdx]
+        let layout = ContextualSourceSheetLayout(
+            frameSize: frame.size, firstLine: block.firstLine, lineCount: block.lines.count,
+            highlightLine: block.highlightLine)
+        let atlasX = file.frame.minX + Self.codeLeftInset
+        let atlasY = file.frame.maxY - Self.fileHeaderHeight - Self.filePadding
+            - CGFloat(block.firstLine - 1) * Self.lineHeight
+        var x = center.x + (atlasX - atlasCenter.x) * k - layout.codeOriginX * k
+        var y = center.y + (atlasY - atlasCenter.y) * k - layout.topOfCodeY * k
+        x = max(viewRect.minX - frame.width * k, min(viewRect.maxX, x))
+        y = max(viewRect.minY - frame.height * k, min(viewRect.maxY, y))
+        return CGPoint(x: x, y: y)
+    }
+
+    private func updateContextualGraph(
+        symbolID: String, visibleRect: CGRect, viewRect: CGRect, center: CGPoint, scale: CGFloat,
+        transition: FocusTransition?
+    ) {
         guard let graph = neighborhood(for: symbolID) else {
             for oldKey in activeGraphKeys {
                 nodeCache[oldKey]?.removeFromParentNode()
@@ -686,7 +760,21 @@ final class AtlasScene {
             return
         }
 
-        let (stripAlpha, glyphAlpha) = ContextualSourceSheetRenderer.lodAlphas(for: scale)
+        let progress = transition?.progress ?? 1
+        let moves = transition != nil && transition?.dissolveOnly == false
+        let startK = moves ? (transition!.atlasScale / scale) : 1
+        let eased = moves ? Self.settleEase(progress) : 1
+        let sheetScale = startK + (1 - startK) * eased
+        let sheetOpacity: CGFloat = transition == nil
+            ? 1 : (moves ? Self.smoothstep(0, 0.15, progress) : progress)
+        let chromeOpacity: CGFloat = transition == nil ? 1 : Self.smoothstep(0.6, 1, progress)
+        graphEdgesNode.opacity = chromeOpacity
+        graphFallbackNode.opacity = chromeOpacity
+
+        // note: LOD follows the size a sheet has on screen, which during the flight is not the camera scale
+        // Focus is for reading, so settled sheets switch to glyphs earlier than the atlas does.
+        let (stripAlpha, glyphAlpha) = ContextualSourceSheetRenderer.lodAlphas(
+            for: scale * sheetScale * (1 + 0.35 * eased))
         graphStripMaterial.transparency = stripAlpha
         graphGlyphMaterial.transparency = glyphAlpha
 
@@ -695,7 +783,7 @@ final class AtlasScene {
         let drawTextured = 220 * scale >= 38
         var renderedCount = 0
 
-        for nodeData in graph.nodes where nodeData.frame.intersects(visibleRect) {
+        for nodeData in graph.nodes where transition != nil || nodeData.frame.intersects(visibleRect) {
             if let sourceBlock = nodeData.sourceBlock, !sourceBlock.lines.isEmpty {
                 // note: source blocks always render as real code sheets (strips + glyphs + header), never one-line cards
                 if renderedCount < Self.maxVisibleGraphNodes {
@@ -720,7 +808,18 @@ final class AtlasScene {
                         )
                     }) {
                         nextActive.insert(key)
-                        scnNode.position = SCNVector3(Double(nodeData.frame.minX), Double(nodeData.frame.minY), 0.0)
+                        var origin = nodeData.frame.origin
+                        if moves, let tr = transition,
+                            let start = transitionStart(
+                                for: sourceBlock, frame: nodeData.frame, viewRect: viewRect, center: center,
+                                k: startK, atlasCenter: tr.atlasCenter)
+                        {
+                            origin = CGPoint(
+                                x: start.x + (origin.x - start.x) * eased, y: start.y + (origin.y - start.y) * eased)
+                        }
+                        scnNode.position = SCNVector3(Double(origin.x), Double(origin.y), 0.0)
+                        scnNode.scale = SCNVector3(Double(sheetScale), Double(sheetScale), 1)
+                        scnNode.opacity = sheetOpacity
                         if scnNode.parent == nil { graphRoot.addChildNode(scnNode) }
                     }
                 }
