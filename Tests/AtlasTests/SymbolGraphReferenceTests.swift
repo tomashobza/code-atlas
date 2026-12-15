@@ -196,7 +196,10 @@ struct SymbolGraphReferenceTests {
         #expect(neighborhood.nodes.count == 1 + 9)
         #expect(neighborhood.edges.count == 9)
         #expect(neighborhood.nodes[0].subtitle == "23 refs")
-        let noisy = neighborhood.nodes.first { $0.filePath == "src/noisy.ts" }!
+        let foldedNoisy = neighborhood.nodes.first { $0.filePath == "src/noisy.ts" }!
+        #expect(foldedNoisy.fold == .collapsed(hidden: 6))
+        let noisy = graph.neighborhood(for: "src/core.ts#target", expanded: [foldedNoisy.id])!
+            .nodes.first { $0.id == foldedNoisy.id }!
         #expect(noisy.sourceBlock?.lines.count == 17)
         #expect(noisy.sourceBlock?.extraHighlightLines.count == 14)
         // Real usages still rank ahead of pure imports.

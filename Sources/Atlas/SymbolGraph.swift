@@ -24,6 +24,8 @@ struct AtlasSourceBlock: Equatable {
     let highlightLine: Int
     /// Further uses of the focused symbol inside the same block.
     var extraHighlightLines: [Int] = []
+    /// Diff mode: '+' / '-' / ' ' as ASCII for each line of the block, empty otherwise.
+    var diffMarks: [UInt8] = []
 
     var lastLine: Int {
         firstLine + max(0, lines.count - 1)
@@ -52,6 +54,21 @@ struct SymbolGraphNode {
     let badgeText: String?
     let subtitle: String?
     var sourceBlock: AtlasSourceBlock? = nil
+
+    /// Whether the block is a context window of a longer one, and how many lines the window hides.
+    enum Fold: Equatable {
+        case none
+        case collapsed(hidden: Int)
+        case expanded
+    }
+    var fold: Fold = .none
+    var foldLabel: String? {
+        switch fold {
+        case .none: return nil
+        case .collapsed(let hidden): return "▸ +\(hidden) lines"
+        case .expanded: return "▾ collapse"
+        }
+    }
 
     init(
         id: String,
@@ -139,6 +156,23 @@ struct SymbolGraphIndex {
     static let maxFocusBlockLines = 400
     static let maxReferenceBlockLines = 400
     private static let unscopedContextLines = 16
+    static let collapsedFocusLines = 18
+    static let collapsedSiteLines = 11
+
+    /// A context window around the highlighted line unless the block is expanded or already short.
+    private static func folded(
+        _ block: AtlasSourceBlock?, maxLines: Int, expanded: Bool
+    ) -> (AtlasSourceBlock?, SymbolGraphNode.Fold) {
+        guard let block, block.lines.count > maxLines + 3 else { return (block, .none) }
+        if expanded { return (block, .expanded) }
+        let range = boundedRangeAround(
+            target: block.highlightLine, within: block.firstLine...block.lastLine, maxLines: maxLines)
+        let slice = Array(block.lines[(range.lowerBound - block.firstLine)...(range.upperBound - block.firstLine)])
+        var window = AtlasSourceBlock(
+            file: block.file, firstLine: range.lowerBound, lines: slice, highlightLine: block.highlightLine)
+        window.extraHighlightLines = block.extraHighlightLines.filter { range.contains($0) }
+        return (window, .collapsed(hidden: block.lines.count - slice.count))
+    }
     private static let topLevelContextRadius = 2
     private static let maxBlockScanLines = 120
     private static let siteIDPrefix = "ref-site:"
@@ -165,6 +199,7 @@ struct SymbolGraphIndex {
 
     private let symbols: [String: SymbolMeta]
     private let fileLines: [String: [String]]
+    private let fileMarks: [String: [UInt8]]
     private let fileSymbols: [String: [AtlasSymbol]]
     private let incoming: [String: [String: Int]]
     private let outgoing: [String: [String: Int]]
@@ -252,6 +287,12 @@ struct SymbolGraphIndex {
 
         self.symbols = metaByID
         self.fileLines = linesByFile
+        var marks: [String: [UInt8]] = [:]
+        for file in index.files {
+            if let diff = file.diff { marks[file.path] = Array(diff.utf8) }
+            if let real = file.realLines { RealLines.byFile[file.path] = real }
+        }
+        self.fileMarks = marks
         self.fileSymbols = symbolsByFile
         self.incoming = inMap
         self.outgoing = outMap
@@ -275,15 +316,23 @@ struct SymbolGraphIndex {
         return (file: ref.file, line: ref.line)
     }
 
-    func neighborhood(for focusID: String) -> SymbolNeighborhood? {
+    func neighborhood(for focusID: String, expanded: Set<String> = []) -> SymbolNeighborhood? {
         guard let focusMeta = symbols[focusID] else { return nil }
         if refs != nil {
-            return referenceNeighborhood(for: focusMeta)
+            return referenceNeighborhood(for: focusMeta, expanded: expanded)
         }
         return callNeighborhood(for: focusMeta)
     }
 
-    private func referenceNeighborhood(for focusMeta: SymbolMeta) -> SymbolNeighborhood {
+    private func withDiffMarks(_ block: AtlasSourceBlock?) -> AtlasSourceBlock? {
+        guard var block, let marks = fileMarks[block.file] else { return block }
+        let lo = block.firstLine - 1
+        guard lo >= 0, lo + block.lines.count <= marks.count else { return block }
+        block.diffMarks = Array(marks[lo..<(lo + block.lines.count)])
+        return block
+    }
+
+    private func referenceNeighborhood(for focusMeta: SymbolMeta, expanded: Set<String>) -> SymbolNeighborhood {
         let allRefs = refs ?? []
         let rawIndices = refIndicesByTarget[focusMeta.id] ?? []
 
@@ -351,7 +400,19 @@ struct SymbolGraphIndex {
             : SymbolGraphPalette.fileTagColor(focusMeta.filePath)
         let focusFileTag = Self.fileTagWithLine(focusMeta.filePath, line: focusMeta.declarationLine)
         let focusExcerpt = focusMeta.declarationLine.flatMap { sourceExcerpt(file: focusMeta.filePath, line: $0, focusColumn: nil) }
-        let focusBlock = declarationSourceBlock(for: focusMeta, maxLines: Self.maxFocusBlockLines)
+        let (foldedFocus, focusFold) = Self.folded(
+            declarationSourceBlock(for: focusMeta, maxLines: Self.maxFocusBlockLines),
+            maxLines: Self.collapsedFocusLines, expanded: expanded.contains(focusMeta.id))
+        var siteFolds: [SymbolGraphNode.Fold] = []
+        for i in shownBlocks.indices {
+            let (block, fold) = Self.folded(
+                shownBlocks[i], maxLines: Self.collapsedSiteLines,
+                expanded: expanded.contains(Self.siteID(for: shownIndices[i])))
+            shownBlocks[i] = block
+            siteFolds.append(fold)
+        }
+        let focusBlock = withDiffMarks(foldedFocus)
+        shownBlocks = shownBlocks.map(withDiffMarks)
         let focusSize = Self.nodeSize(for: focusBlock, isFocus: true)
         let totalLabel: String
         if totalRefs > coveredRefs {
@@ -366,7 +427,7 @@ struct SymbolGraphIndex {
             width: focusSize.width,
             height: focusSize.height
         )
-        let focusNode = SymbolGraphNode(
+        var focusNode = SymbolGraphNode(
             id: focusMeta.id,
             name: focusMeta.name,
             kind: focusMeta.kind,
@@ -382,6 +443,7 @@ struct SymbolGraphIndex {
             subtitle: totalLabel,
             sourceBlock: focusBlock
         )
+        focusNode.fold = focusFold
         nodes.append(focusNode)
         posBySymbol[focusNode.id] = CGPoint(x: focusFrame.midX, y: focusFrame.midY)
         bounds = bounds.union(focusFrame)
@@ -431,7 +493,7 @@ struct SymbolGraphIndex {
                     : SymbolGraphPalette.fileTagColor(ref.file)
                 let excerpt = sourceExcerpt(file: ref.file, line: ref.line, focusColumn: ref.column)
                 let nodeIdx = nodes.count
-                let node = SymbolGraphNode(
+                var node = SymbolGraphNode(
                     id: siteID,
                     name: displayName,
                     kind: displayKind,
@@ -446,6 +508,7 @@ struct SymbolGraphIndex {
                     badgeText: ref.inferred == true ? "name match" : (isTopLevel ? "top-level" : "ref"),
                     sourceBlock: block
                 )
+                node.fold = siteFolds[row]
                 nodes.append(node)
                 posBySymbol[siteID] = CGPoint(x: rect.midX, y: rect.midY)
                 bounds = bounds.union(rect)
@@ -588,7 +651,7 @@ struct SymbolGraphIndex {
     private static func fileTagWithLine(_ path: String, line: Int?) -> String {
         let base = shortFileTag(path)
         guard let line, line >= 1, !path.isEmpty else { return base }
-        return "\(base):\(line)"
+        return "\(base):\(RealLines.of(path, line))"
     }
 
     private func callNeighborhood(for focusMeta: SymbolMeta) -> SymbolNeighborhood {
@@ -1040,7 +1103,7 @@ struct SymbolGraphIndex {
 
         let minWidth: CGFloat = isFocus ? 360 : 320
         let maxWidth: CGFloat = 1240
-        let headerHeight: CGFloat = isFocus ? 58 : 50
+        let headerHeight = CodeLayoutMetrics.fileHeaderHeight
         let codeVerticalPadding: CGFloat = CodeLayoutMetrics.filePadding * 2 + 4
 
         let maxLineCols = block.lines.reduce(0) { longest, line in

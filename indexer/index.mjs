@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { parseSync, visitorKeys } from "oxc-parser";
 
@@ -944,7 +945,7 @@ function extractModuleInfo(relPath, mod, fileSet, defaultExportSymbolId) {
   return { importBindings, rawExports, starReexports };
 }
 
-export function indexDirectory(rootDir) {
+export function indexDirectory(rootDir, options = {}) {
   const absRoot = path.resolve(rootDir);
   const relPaths = discoverFiles(absRoot);
   const fileSet = new Set(relPaths);
@@ -1111,7 +1112,215 @@ export function indexDirectory(rootDir) {
       symbols: f.symbols,
     }));
 
-  return { files, calls, refs };
+  const index = { files, calls, refs };
+  if (options.diffBase) applyDiff(absRoot, index, options.diffBase, options.all === true);
+  return index;
+}
+
+function git(absRoot, args) {
+  return execFileSync("git", ["-C", absRoot, ...args], {
+    encoding: "utf8",
+    maxBuffer: 1 << 30,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+/** Hunks of the working tree against the merge base with `base`, by path relative to `absRoot`. */
+export function readDiff(absRoot, base) {
+  const mergeBase = git(absRoot, ["merge-base", base, "HEAD"]).trim();
+  const out = git(absRoot, ["diff", "-U0", "-M", "--relative", "--no-color", mergeBase, "--", "."]);
+  const byFile = new Map();
+  let hunks = null;
+  let hunk = null;
+  for (const line of out.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      hunks = null;
+      hunk = null;
+    } else if (!hunk && line.startsWith("+++ ")) {
+      const target = line.slice(4);
+      hunks = null;
+      if (target !== "/dev/null") {
+        hunks = [];
+        byFile.set(target.startsWith("b/") ? target.slice(2) : target, hunks);
+      }
+    } else if (line.startsWith("@@ ")) {
+      const m = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
+      hunk = null;
+      if (m && hunks) {
+        hunk = { newStart: Number(m[1]), newCount: m[2] === undefined ? 1 : Number(m[2]), removed: [] };
+        hunks.push(hunk);
+      }
+    } else if (hunk && line.startsWith("-")) {
+      hunk.removed.push(line.slice(1));
+    }
+  }
+  // note: git diff does not list untracked files, and a new file in an MR is exactly what a reviewer must see
+  const untracked = git(absRoot, ["ls-files", "--others", "--exclude-standard", "--", "."]);
+  for (const rel of untracked.split("\n")) {
+    if (rel && !byFile.has(rel)) byFile.set(rel, "new");
+  }
+  return byFile;
+}
+
+/**
+ * Turns each changed file into an inline diff: removed lines are interleaved above the lines that replaced
+ * them, `diff` marks every display line (' ', '+', '-'), and `realLines` keeps the real line numbers.
+ */
+function applyDiff(absRoot, index, base, keepUnchanged) {
+  const diff = readDiff(absRoot, base);
+  const lineMaps = new Map();
+  for (const file of index.files) {
+    const hunks = diff.get(file.path);
+    if (!hunks) continue;
+    const count = file.lines.length;
+    const removedBefore = new Map();
+    const added = new Uint8Array(count + 2);
+    if (hunks === "new") {
+      added.fill(1);
+    } else {
+      for (const h of hunks) {
+        for (let i = 0; i < h.newCount; i++) added[h.newStart + i] = 1;
+        if (h.removed.length === 0) continue;
+        // a pure deletion reports the line before it, so its text goes above the next line
+        const at = h.newCount > 0 ? h.newStart : h.newStart + 1;
+        removedBefore.set(at, (removedBefore.get(at) ?? []).concat(h.removed));
+      }
+    }
+    const lines = [];
+    const real = [];
+    let marks = "";
+    const map = new Int32Array(count + 2);
+    for (let n = 1; n <= count + 1; n++) {
+      for (const text of removedBefore.get(n) ?? []) {
+        lines.push(text);
+        real.push(0);
+        marks += "-";
+      }
+      if (n > count) break;
+      map[n] = lines.length + 1;
+      lines.push(file.lines[n - 1]);
+      real.push(n);
+      marks += added[n] ? "+" : " ";
+    }
+    map[count + 1] = lines.length + 1;
+    file.lines = lines;
+    file.diff = marks;
+    file.realLines = real;
+    for (const sym of file.symbols) {
+      sym.startLine = map[sym.startLine];
+      sym.endLine = map[sym.endLine];
+      if (sym.nameLine) sym.nameLine = map[sym.nameLine];
+    }
+    lineMaps.set(file.path, map);
+  }
+  for (const list of [index.calls, index.refs]) {
+    for (const item of list) {
+      const map = lineMaps.get(item.file);
+      if (map) item.line = map[item.line];
+    }
+  }
+  if (keepUnchanged) return;
+  index.files = index.files.filter((f) => lineMaps.has(f.path));
+  const foldMaps = new Map();
+  const alive = new Set();
+  for (const file of index.files) {
+    foldMaps.set(file.path, foldUnchanged(file));
+    for (const sym of file.symbols) alive.add(sym.id);
+  }
+  const keep = (item) => {
+    const map = foldMaps.get(item.file);
+    if (!map || !map[item.line]) return false;
+    if (!alive.has(item.to) || (item.from != null && !alive.has(item.from))) return false;
+    item.line = map[item.line];
+    return true;
+  };
+  index.calls = index.calls.filter(keep);
+  index.refs = index.refs.filter(keep);
+}
+
+const WHOLE_BLOCK_MAX_LINES = 120;
+const LONG_BLOCK_CONTEXT = 12;
+const LOOSE_CONTEXT = 6;
+const MIN_FOLD = 4;
+
+/**
+ * Keeps only the blocks a diff touches: the whole enclosing function when it is short, otherwise context
+ * around the change. Each run of dropped lines becomes one `// ... N unchanged lines` line marked '~'.
+ * Returns old display line -> new display line, 0 for dropped lines.
+ */
+function foldUnchanged(file) {
+  const count = file.lines.length;
+  const keep = new Uint8Array(count + 2);
+  const blocks = file.symbols.filter((s) => s.kind === "function" || s.kind === "method");
+  const markRange = (from, to) => {
+    for (let n = Math.max(1, from); n <= Math.min(count, to); n++) keep[n] = 1;
+  };
+  for (let n = 1; n <= count; n++) {
+    if (file.diff[n - 1] === " ") continue;
+    let best = null;
+    for (const b of blocks) {
+      if (b.startLine <= n && n <= b.endLine && (!best || b.endLine - b.startLine < best.endLine - best.startLine)) {
+        best = b;
+      }
+    }
+    if (!best) markRange(n - LOOSE_CONTEXT, n + LOOSE_CONTEXT);
+    else if (best.endLine - best.startLine < WHOLE_BLOCK_MAX_LINES) markRange(best.startLine, best.endLine);
+    else markRange(n - LONG_BLOCK_CONTEXT, n + LONG_BLOCK_CONTEXT);
+  }
+  // a fold that hides fewer lines than it costs to read is not worth it
+  for (let n = 1; n <= count; ) {
+    if (keep[n]) {
+      n++;
+      continue;
+    }
+    let end = n;
+    while (end <= count && !keep[end]) end++;
+    if (end - n < MIN_FOLD) for (let k = n; k < end; k++) keep[k] = 1;
+    n = end;
+  }
+
+  const lines = [];
+  const real = [];
+  let marks = "";
+  const refMap = new Int32Array(count + 2);
+  const anyMap = new Int32Array(count + 2);
+  for (let n = 1; n <= count; ) {
+    if (keep[n]) {
+      lines.push(file.lines[n - 1]);
+      real.push(file.realLines[n - 1]);
+      marks += file.diff[n - 1];
+      refMap[n] = anyMap[n] = lines.length;
+      n++;
+      continue;
+    }
+    let end = n;
+    while (end <= count && !keep[end]) end++;
+    const indent = /^\s*/.exec(file.lines[end - 1] ?? "")[0];
+    lines.push(`${indent}// ... ${end - n} unchanged lines`);
+    real.push(0);
+    marks += "~";
+    for (let k = n; k < end; k++) anyMap[k] = lines.length;
+    n = end;
+  }
+  file.symbols = file.symbols.filter((sym) => {
+    let visible = false;
+    for (let n = sym.startLine; n <= sym.endLine && !visible; n++) visible = keep[n] === 1;
+    if (!visible) return false;
+    if (sym.nameLine && !keep[sym.nameLine]) {
+      delete sym.nameLine;
+      delete sym.nameColumn;
+      delete sym.nameEndColumn;
+    } else if (sym.nameLine) {
+      sym.nameLine = refMap[sym.nameLine];
+    }
+    sym.startLine = anyMap[sym.startLine];
+    sym.endLine = anyMap[sym.endLine];
+    return true;
+  });
+  file.lines = lines;
+  file.realLines = real;
+  file.diff = marks;
+  return refMap;
 }
 
 function collectFileRefsAndCalls(
@@ -2115,9 +2324,15 @@ function isMainModule() {
 }
 
 if (isMainModule()) {
-  const rootArg = process.argv[2];
-  if (!rootArg) {
-    process.stderr.write("Usage: node indexer/index.mjs <root>\n");
+  const argv = process.argv.slice(2);
+  const options = {};
+  const diffAt = argv.indexOf("--diff");
+  if (diffAt >= 0) options.diffBase = argv.splice(diffAt, 2)[1];
+  const allAt = argv.indexOf("--all");
+  if (allAt >= 0) options.all = argv.splice(allAt, 1).length === 1;
+  const rootArg = argv[0];
+  if (!rootArg || argv.length !== 1 || (diffAt >= 0 && !options.diffBase)) {
+    process.stderr.write("Usage: node indexer/index.mjs <root> [--diff <base-ref> [--all]]\n");
     process.exit(1);
   }
   const absRoot = path.resolve(rootArg);
@@ -2133,6 +2348,13 @@ if (isMainModule()) {
     process.exit(1);
   }
 
-  const index = indexDirectory(absRoot);
+  let index;
+  try {
+    index = indexDirectory(absRoot, options);
+  } catch (error) {
+    if (!options.diffBase) throw error;
+    process.stderr.write(`Error: cannot diff against ${options.diffBase}: ${String(error.stderr || error.message).trim()}\n`);
+    process.exit(1);
+  }
   process.stdout.write(JSON.stringify(index) + "\n");
 }

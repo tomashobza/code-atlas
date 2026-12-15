@@ -75,7 +75,12 @@ struct SymbolGraphSourceBlockTests {
         #expect(smallBlock?.lines[2] == "  let sum = 0;")
         #expect(smallBlock?.lines[4] == "\t\tsum += item;")
 
-        let hugeNeighborhood = graph.neighborhood(for: "src/huge.ts#HugeService")!
+        // Long declarations open as a context window and show whole once expanded.
+        let foldedHuge = graph.neighborhood(for: "src/huge.ts#HugeService")!.nodes[0]
+        #expect(foldedHuge.sourceBlock?.lines.count == SymbolGraphIndex.collapsedFocusLines)
+        #expect(foldedHuge.fold == .collapsed(hidden: 42 - SymbolGraphIndex.collapsedFocusLines))
+        let hugeNeighborhood = graph.neighborhood(for: "src/huge.ts#HugeService", expanded: ["src/huge.ts#HugeService"])!
+        #expect(hugeNeighborhood.nodes[0].fold == .expanded)
         let hugeFocus = hugeNeighborhood.nodes[0]
         let hugeBlock = hugeFocus.sourceBlock
         #expect(hugeBlock != nil)
@@ -145,7 +150,11 @@ struct SymbolGraphSourceBlockTests {
         #expect(smallBlock.highlightLine == 3)
         #expect(smallBlock.lines == smallCallerLines)
 
-        let hugeMidSite = sites.first { $0.filePath == "src/huge.ts" }!
+        let foldedSite = sites.first { $0.filePath == "src/huge.ts" }!
+        #expect(foldedSite.sourceBlock?.lines.count == SymbolGraphIndex.collapsedSiteLines)
+        #expect(foldedSite.sourceBlock?.extraHighlightLines == [])
+        let hugeMidSite = graph.neighborhood(for: "src/target.ts#target", expanded: [foldedSite.id])!
+            .nodes.first { $0.id == foldedSite.id }!
         let hugeMidBlock = hugeMidSite.sourceBlock!
         #expect(hugeMidBlock.lines == hugeCallerLines)
         #expect(hugeMidBlock.extraHighlightLines == [50])

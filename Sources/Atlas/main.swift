@@ -26,7 +26,10 @@ item.submenu = NSMenu()
 item.submenu?.addItem(withTitle: "Quit Code Atlas", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 app.mainMenu = menu
 let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 780), styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
-window.title = "Code Atlas · \(index.files.count) files · \(index.calls.count) call sites"
+let isDiff = index.files.contains { $0.diff != nil }
+window.title = isDiff
+    ? "Code Atlas · diff · \(index.files.count) changed files"
+    : "Code Atlas · \(index.files.count) files · \(index.calls.count) call sites"
 window.contentMinSize = NSSize(width: 580, height: 360)
 window.contentView = Viewer(index: index)
 window.isReleasedWhenClosed = false

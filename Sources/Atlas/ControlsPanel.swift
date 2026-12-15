@@ -338,6 +338,7 @@ final class ControlsPanelView: NSVisualEffectView {
             ("Zoom", "Pinch / ⌘Scroll / + −"),
             ("Fit / 100%", "0 / 1"),
             ("Focus symbol", "Click symbol / Esc"),
+            ("Expand block", "E / ⇧E all / click ▸"),
             ("History", "⌃O / ⌃I  or  ⌘[ / ⌘]"),
             ("Toggle panel", "?"),
         ]

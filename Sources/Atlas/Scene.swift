@@ -37,6 +37,13 @@ final class AtlasScene {
 
     private let symbolGraph: SymbolGraphIndex
     private var cachedNeighborhood: SymbolNeighborhood?
+    private static let maxGlyphBuildsPerPass = 6
+    /// True when the last update left visible text unbuilt; the host should update again soon.
+    private(set) var hasPendingGlyphWork = false
+    /// Focus blocks shown whole instead of as a context window, by node id.
+    var expandedGraphNodes: Set<String> = [] {
+        didSet { if expandedGraphNodes != oldValue { cachedNeighborhood = nil } }
+    }
 
     // MARK: - Runtime State & Bounded LRU Cache
 
@@ -146,11 +153,16 @@ final class AtlasScene {
 
         // Build persistent GPU geometry for all code strips, backdrops, symbol bars, and call highlights once
         let dirQuads = atlas.directories.map { ($0.frame, Theme.rgbaFloat(Theme.dirHeaderFill)) }
+        var diffMarks: [String: [UInt8]] = [:]
+        for file in index.files {
+            if let diff = file.diff { diffMarks[file.path] = Array(diff.utf8) }
+        }
         let fileInputs = atlas.files.map { f -> PersistentCodeFileInput in
-            let symBars = f.symbols.map { sym -> (CGRect, SIMD4<Float>) in
+            var symBars = f.symbols.map { sym -> (CGRect, SIMD4<Float>) in
                 let bar = CGRect(x: f.frame.minX + 3, y: sym.frame.minY, width: 3.5, height: sym.frame.height)
                 return (bar, Theme.rgbaFloat(sym.color.withAlphaComponent(0.72)))
             }
+            symBars.append(contentsOf: Self.diffBands(marks: diffMarks[f.path] ?? [], frame: f.frame))
             var callRects: [CGRect] = []
             for calls in f.callsByLine.values {
                 for c in calls { callRects.append(c.worldRect) }
@@ -385,9 +397,9 @@ final class AtlasScene {
             let locText: String
             if let loc = symbolIndexByID[id] {
                 let sym = files[loc.fileIdx].symbols[loc.symIdx]
-                locText = "\(files[loc.fileIdx].path):\(sym.startLine)"
+                locText = "\(files[loc.fileIdx].path):\(RealLines.of(files[loc.fileIdx].path, sym.startLine))"
             } else if let refLoc = symbolGraph.referenceLocation(for: id) {
-                locText = "\(refLoc.file):\(refLoc.line)"
+                locText = "\(refLoc.file):\(RealLines.of(refLoc.file, refLoc.line))"
             } else {
                 locText = node.filePath.isEmpty ? "external" : node.filePath
             }
@@ -410,7 +422,8 @@ final class AtlasScene {
                 guard let loc = symbolIndexByID[symID] else { return nil }
                 let file = files[loc.fileIdx]
                 let sym = file.symbols[loc.symIdx]
-                let lineRange = sym.startLine == sym.endLine ? "\(sym.startLine)" : "\(sym.startLine)–\(sym.endLine)"
+                let (l0, l1) = (RealLines.of(file.path, sym.startLine), RealLines.of(file.path, sym.endLine))
+                let lineRange = l0 == l1 ? "\(l0)" : "\(l0)–\(l1)"
                 return AtlasHoverInfo(
                     target: .symbol(id: symID),
                     name: sym.name,
@@ -431,7 +444,7 @@ final class AtlasScene {
                         target: .symbol(id: targetID),
                         name: targetSym.name,
                         kind: "\(rolePrefix) · \(targetSym.kind)",
-                        location: "\(targetFile.path):\(targetSym.startLine)",
+                        location: "\(targetFile.path):\(RealLines.of(targetFile.path, targetSym.startLine))",
                         hint: "Click to inspect references",
                         accentColor: isCall ? Theme.callUnderline : targetSym.color,
                         highlightWorldRect: rect,
@@ -468,7 +481,7 @@ final class AtlasScene {
                             target: hit,
                             name: targetSym.name,
                             kind: "call · \(targetSym.kind)",
-                            location: "\(targetFile.path):\(targetSym.startLine)",
+                            location: "\(targetFile.path):\(RealLines.of(targetFile.path, targetSym.startLine))",
                             hint: "Click to jump to definition",
                             accentColor: Theme.callUnderline,
                             highlightWorldRect: callRect,
@@ -493,7 +506,8 @@ final class AtlasScene {
                     if let loc = symbolIndexByID[id] {
                         let file = files[loc.fileIdx]
                         let sym = file.symbols[loc.symIdx]
-                        let lineRange = sym.startLine == sym.endLine ? "\(sym.startLine)" : "\(sym.startLine)–\(sym.endLine)"
+                        let (l0, l1) = (RealLines.of(file.path, sym.startLine), RealLines.of(file.path, sym.endLine))
+                let lineRange = l0 == l1 ? "\(l0)" : "\(l0)–\(l1)"
                         return AtlasHoverInfo(
                             target: hit,
                             name: sym.name,
@@ -629,11 +643,58 @@ final class AtlasScene {
         return CGPoint(x: file.frame.midX, y: lineCenterY)
     }
 
+    static let diffAdded = SIMD4<Float>(0.20, 0.72, 0.36, 1)
+    static let diffRemoved = SIMD4<Float>(0.94, 0.30, 0.30, 1)
+    static let diffFold = SIMD4<Float>(0.03, 0.04, 0.06, 0.55)
+    // note: blending is linear, so a small alpha already reads as a clear tint on the dark sheet
+    static let diffBandAlpha: Float = 0.05
+
+    /// Inline-diff backgrounds for a file sheet: one band per run of added or removed lines, plus a gutter bar.
+    private static func diffBands(marks: [UInt8], frame: CGRect) -> [(CGRect, SIMD4<Float>)] {
+        var bands: [(CGRect, SIMD4<Float>)] = []
+        let top = frame.maxY - fileHeaderHeight - filePadding
+        var i = 0
+        while i < marks.count {
+            let mark = marks[i]
+            var j = i + 1
+            while j < marks.count, marks[j] == mark { j += 1 }
+            let y = top - CGFloat(j) * lineHeight
+            let h = CGFloat(j - i) * lineHeight
+            let band = CGRect(x: frame.minX + 1, y: y, width: frame.width - 2, height: h)
+            if mark == 43 || mark == 45 {
+                let color = mark == 43 ? diffAdded : diffRemoved
+                bands.append((band, SIMD4<Float>(color.x, color.y, color.z, diffBandAlpha)))
+                bands.append((CGRect(x: frame.minX, y: y, width: 3, height: h), color))
+            } else if mark == 126 {
+                bands.append((band, diffFold))
+            }
+            i = j
+        }
+        return bands
+    }
+
+    private static func joinTags(_ a: String?, _ b: String?) -> String? {
+        let parts = [a, b].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: "  ·  ")
+    }
+
+    /// The foldable focus block whose header tag is under `world`, if any.
+    func foldToggleTarget(at world: CGPoint, graphSymbol: String) -> String? {
+        guard let graph = neighborhood(for: graphSymbol) else { return nil }
+        return graph.nodes.first { node in
+            guard node.fold != .none, node.sourceBlock != nil else { return false }
+            let header = CGRect(
+                x: node.frame.maxX - 190, y: node.frame.maxY - CodeLayoutMetrics.fileHeaderHeight,
+                width: 190, height: CodeLayoutMetrics.fileHeaderHeight)
+            return header.contains(world)
+        }?.id
+    }
+
     private func neighborhood(for symbolID: String) -> SymbolNeighborhood? {
         if let cached = cachedNeighborhood, cached.focusID == symbolID {
             return cached
         }
-        guard let built = symbolGraph.neighborhood(for: symbolID) else { return nil }
+        guard let built = symbolGraph.neighborhood(for: symbolID, expanded: expandedGraphNodes) else { return nil }
         cachedNeighborhood = built
         return built
     }
@@ -658,6 +719,8 @@ final class AtlasScene {
         glyphMaterial.transparency = glyphAlpha
 
         var nextActive = Set<CacheKey>()
+        var builtThisPass = 0
+        hasPendingGlyphWork = false
 
         if glyphAlpha > 0.005 {
             let visibleFileIndices = fileGrid.query(rect: visibleRect)
@@ -696,6 +759,14 @@ final class AtlasScene {
                     guard chunkFrame.intersects(visibleRect) else { continue }
 
                     let key = CacheKey.atlasGlyphChunk(fIdx, cIdx)
+                    if nodeCache[key] == nil {
+                        // perf: a chunk costs ~0.7 ms to build; spread a screenful over frames instead of hitching
+                        if builtThisPass >= Self.maxGlyphBuildsPerPass {
+                            hasPendingGlyphWork = true
+                            continue
+                        }
+                        builtThisPass += 1
+                    }
                     let node = cachedGlyphNode(for: key) {
                         CodeAtlasGeometry.buildGlyphChunkNode(
                             lines: file.lines,
@@ -801,8 +872,10 @@ final class AtlasScene {
                             frame: nodeData.frame,
                             role: nodeData.role,
                             source: sourceBlock,
-                            badgeText: nodeData.badgeText,
-                            subtitle: nodeData.subtitle,
+                            badgeText: nodeData.role == .focus
+                                ? nodeData.badgeText : Self.joinTags(nodeData.badgeText, nodeData.foldLabel),
+                            subtitle: nodeData.role == .focus
+                                ? Self.joinTags(nodeData.subtitle, nodeData.foldLabel) : nodeData.subtitle,
                             stripMaterial: self.graphStripMaterial,
                             glyphMaterial: self.graphGlyphMaterial
                         )

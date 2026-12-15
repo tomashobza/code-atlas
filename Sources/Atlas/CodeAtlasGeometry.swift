@@ -22,9 +22,9 @@ enum CodeLayoutMetrics {
     static let sheetChunkLines: Int = 96
     static let glyphChunkLines: Int = 128
 
-    // perf: below four screen points, glyph detail is indistinguishable from the strips.
-    static let glyphFadeStart: CGFloat = 0.34
-    static let glyphFadeEnd: CGFloat = 0.58
+    // note: text stays as glyphs down to ~4pt on screen; below that the strips read better and cost less.
+    static let glyphFadeStart: CGFloat = 0.20
+    static let glyphFadeEnd: CGFloat = 0.36
 
     // Maps a 0-based UTF-16 column offset to a visual column with tab expansion.
     static func visualColumn(forUtf16Column targetCol: Int, in line: String) -> Int {

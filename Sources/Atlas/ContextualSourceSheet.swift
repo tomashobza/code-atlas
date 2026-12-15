@@ -101,7 +101,7 @@ enum ContextualSourceSheetRenderer {
     static func headerLabel(file: String, highlightLine: Int) -> String {
         let short = shortFileTag(file)
         if highlightLine >= 1 && !file.isEmpty {
-            return "\(short):\(highlightLine)"
+            return "\(short):\(RealLines.of(file, highlightLine))"
         }
         return short
     }
@@ -135,7 +135,9 @@ enum ContextualSourceSheetRenderer {
 
         // 1. Sheet backdrop, exact highlight line wash + gutter pip, role accent bar, and crisp borders
         let extraOffsets = source.extraHighlightLines.map { $0 - source.highlightLine }
-        if let backdrop = buildBackdropNode(layout: layout, role: role, extraLineOffsets: extraOffsets) {
+        if let backdrop = buildBackdropNode(
+            layout: layout, role: role, extraLineOffsets: extraOffsets, diffMarks: source.diffMarks)
+        {
             backdrop.node.name = backdropNodeName
             backdrop.node.renderingOrder += sheetOrderBase
             root.addChildNode(backdrop.node)
@@ -205,7 +207,8 @@ enum ContextualSourceSheetRenderer {
     private static func buildBackdropNode(
         layout: ContextualSourceSheetLayout,
         role: SymbolGraphNode.Role,
-        extraLineOffsets: [Int] = []
+        extraLineOffsets: [Int] = [],
+        diffMarks: [UInt8] = []
     ) -> (node: SCNNode, bytes: Int)? {
         let w = layout.frameSize.width
         let h = layout.frameSize.height
@@ -238,6 +241,19 @@ enum ContextualSourceSheetRenderer {
 
         // Card fill
         emit(fullRect, fill)
+
+        // Inline diff backgrounds, under the reference highlight
+        for (i, mark) in diffMarks.enumerated() where i < layout.visibleLineCount {
+            let y = layout.topOfCodeY - CGFloat(i + 1) * CodeLayoutMetrics.lineHeight
+            let band = CGRect(x: 1, y: y, width: max(0, w - 2), height: CodeLayoutMetrics.lineHeight)
+            if mark == 43 || mark == 45 {
+                let color = mark == 43 ? AtlasScene.diffAdded : AtlasScene.diffRemoved
+                emit(band, SIMD4<Float>(color.x, color.y, color.z, AtlasScene.diffBandAlpha))
+                emit(CGRect(x: w - 4, y: y, width: 3, height: CodeLayoutMetrics.lineHeight), color)
+            } else if mark == 126 {
+                emit(band, AtlasScene.diffFold)
+            }
+        }
 
         // Exact highlighted line band + crisp left gutter pip
         if let hlRect = layout.highlightRect {

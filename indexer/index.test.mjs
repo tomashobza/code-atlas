@@ -614,3 +614,65 @@ test("unknown receivers match members by name, marked inferred; exact resolution
   assert.deepEqual(to("a.ts#Engine.helper").map((r) => [r.line, r.inferred]), [[2, undefined]]);
   assert.equal(to("a.ts#Engine.get").length, 0);
 });
+
+test("--diff interleaves removed lines, marks added lines, remaps line numbers, keeps only changed files", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "atlas-diff-"));
+  const run = (...args) => execFileSync("git", ["-C", root, "-c", "user.email=a@b.c", "-c", "user.name=t", ...args]);
+  const write = (name, lines) => fs.writeFileSync(path.join(root, name), lines.join("\n") + "\n");
+  run("init", "-q", "-b", "main");
+  write("a.ts", ["export function keep() {", "  return 1;", "}", "export function gone() {", "  return 2;", "}", "export function edit() {", "  return keep();", "}"]);
+  write("same.ts", ["export const untouched = 1;"]);
+  run("add", ".");
+  run("commit", "-qm", "base");
+  run("checkout", "-qb", "feature");
+  write("a.ts", ["export function keep() {", "  return 1;", "}", "export function edit() {", "  const x = keep();", "  return x;", "}"]);
+  write("fresh.ts", ["export const fresh = 1;"]);
+
+  const { files, refs } = indexDirectory(root, { diffBase: "main" });
+  assert.deepEqual(files.map((f) => f.path), ["a.ts", "fresh.ts"]);
+  const a = files[0];
+  assert.deepEqual(a.lines.slice(3, 6), ["export function gone() {", "  return 2;", "}"]);
+  // the file ends with a newline, so there is a final empty line
+  assert.equal(a.diff, "   --- -++  ");
+  assert.deepEqual(a.realLines, [1, 2, 3, 0, 0, 0, 4, 0, 5, 6, 7, 8]);
+  const edit = a.symbols.find((s) => s.name === "edit");
+  assert.deepEqual([edit.startLine, edit.endLine, edit.nameLine], [7, 11, 7]);
+  assert.deepEqual(refs.filter((r) => r.to === "a.ts#keep").map((r) => r.line), [9]);
+  assert.equal(files[1].diff, "++");
+
+  assert.equal(indexDirectory(root, { diffBase: "main", all: true }).files.length, 3);
+});
+
+test("--diff folds unchanged code away and keeps the changed function whole", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "atlas-fold-"));
+  const run = (...args) => execFileSync("git", ["-C", root, "-c", "user.email=a@b.c", "-c", "user.name=t", ...args]);
+  const fn = (name, body) => [`export function ${name}() {`, ...body, "}"];
+  const filler = (name) => fn(name, Array.from({ length: 10 }, (_, i) => `  const ${name}${i} = ${i};`));
+  const write = (body) =>
+    fs.writeFileSync(
+      path.join(root, "a.ts"),
+      [...filler("before"), ...fn("target", body), ...filler("after"), ...fn("caller", ["  return target();"])].join("\n")
+    );
+  run("init", "-q", "-b", "main");
+  write(["  return 1;"]);
+  run("add", ".");
+  run("commit", "-qm", "base");
+  write(["  const one = 1;", "  return one;"]);
+
+  const { files, refs } = indexDirectory(root, { diffBase: "main" });
+  const a = files[0];
+  assert.deepEqual(a.lines, [
+    "// ... 12 unchanged lines",
+    "export function target() {",
+    "  return 1;",
+    "  const one = 1;",
+    "  return one;",
+    "}",
+    "// ... 15 unchanged lines",
+  ]);
+  assert.equal(a.diff, "~ -++ ~");
+  assert.deepEqual(a.realLines, [0, 13, 0, 14, 15, 16, 0]);
+  assert.deepEqual(a.symbols.filter((s) => s.kind === "function").map((s) => [s.name, s.startLine, s.endLine]), [["target", 2, 6]]);
+  // the caller is folded away, so its reference goes with it
+  assert.equal(refs.filter((r) => r.to === "a.ts#target").length, 0);
+});

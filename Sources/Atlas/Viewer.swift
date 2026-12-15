@@ -50,6 +50,7 @@ final class Viewer: NSView {
         var progress: CGFloat
     }
     private var focusAnim: FocusAnim?
+    private var lastPointer: CGPoint?
     private var focusTimer: Timer?
     private var _transitionFrameCount = 0
     private let hoverInspector: HoverInspectorView
@@ -239,6 +240,14 @@ final class Viewer: NSView {
     func flushPendingFilterRebuild() {
         rebuildQueue.sync {}
         applyCompletedRebuildIfNeeded()
+    }
+
+    func setCamera(center newCenter: CGPoint, scale newScale: CGFloat) {
+        cancelTransition()
+        stopAnimation()
+        center = newCenter
+        scale = clampScale(newScale)
+        applySceneUpdate()
     }
 
     func cancelTransition() {
@@ -450,6 +459,7 @@ final class Viewer: NSView {
             atlasScene.focusTransition = nil
             atlasScene.update(center: center, scale: scale, viewport: viewport, graphSymbol: graphSymbol)
         }
+        if atlasScene.hasPendingGlyphWork { scheduleCoalescedSceneUpdate() }
         updateHUD()
     }
 
@@ -888,6 +898,9 @@ final class Viewer: NSView {
                 return true
             }
             switch key {
+            case "e" where graphSymbol != nil:
+                if flags == .shift { toggleAllFolds() } else { toggleFoldUnderPointer() }
+                return true
             case "0":
                 resetView()
                 return true
@@ -980,7 +993,49 @@ final class Viewer: NSView {
         scheduleCoalescedSceneUpdate()
     }
 
+    // MARK: - Folding Focus Blocks
+
+    /// Flips the given blocks between context window and whole block, keeping `anchor`'s top-left corner in place.
+    func toggleFold(_ ids: [String], anchor: String?) {
+        guard let sym = graphSymbol, !ids.isEmpty else { return }
+        flushPendingSceneUpdate()
+        cancelTransition()
+        stopAnimation()
+        hoverInspector.clear()
+        func corner() -> CGPoint? {
+            guard let anchor,
+                let frame = atlasScene.symbolNeighborhood(for: sym)?.nodes.first(where: { $0.id == anchor })?.frame
+            else { return nil }
+            return CGPoint(x: frame.minX, y: frame.maxY)
+        }
+        let before = corner()
+        atlasScene.expandedGraphNodes.formSymmetricDifference(ids)
+        if let before, let after = corner() {
+            center.x += after.x - before.x
+            center.y += after.y - before.y
+        }
+        applySceneUpdate()
+    }
+
+    private func toggleFoldUnderPointer() {
+        guard let sym = graphSymbol, let point = lastPointer else { return }
+        let world = screenToWorld(point)
+        guard let node = atlasScene.symbolNeighborhood(for: sym)?.nodes
+            .first(where: { $0.fold != .none && $0.frame.contains(world) })
+        else { return }
+        toggleFold([node.id], anchor: node.id)
+    }
+
+    private func toggleAllFolds() {
+        guard let sym = graphSymbol, let nodes = atlasScene.symbolNeighborhood(for: sym)?.nodes else { return }
+        let expanded = nodes.filter { $0.fold == .expanded }.map(\.id)
+        let collapsed = nodes.filter { if case .collapsed = $0.fold { return true } else { return false } }.map(\.id)
+        // note: any expanded block means "collapse all"; otherwise expand everything
+        toggleFold(expanded.isEmpty ? collapsed : expanded, anchor: nodes.first?.id)
+    }
+
     func handleHover(at viewPoint: CGPoint) {
+        lastPointer = viewPoint
         guard animation == nil,
               focusAnim == nil,
               emptyStateView.isHidden,
@@ -1006,6 +1061,12 @@ final class Viewer: NSView {
     func handleClick(at viewPoint: CGPoint) {
         window?.makeFirstResponder(self)
         guard emptyStateView.isHidden else { return }
+        if let sym = graphSymbol, focusAnim == nil,
+            let id = atlasScene.foldToggleTarget(at: screenToWorld(viewPoint), graphSymbol: sym)
+        {
+            toggleFold([id], anchor: id)
+            return
+        }
         jumpToTarget(at: viewPoint)
     }
 }

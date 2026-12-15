@@ -1,12 +1,17 @@
 #!/bin/bash
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-if [[ $# != 1 || ! -d "$1" ]]; then echo 'Usage: ./atlas <repository-directory>' >&2; exit 2; fi
+usage() { echo 'Usage: ./atlas <repository-directory> [--diff <base-ref> [--all]]' >&2; exit 2; }
+[[ $# -ge 1 && -d "$1" ]] || usage
 root=$(cd -- "$1" && pwd)
+shift
+# note: --diff shows only files changed since the merge base with <base-ref>; --all keeps the rest of the repo too
+[[ $# == 0 || ( "$1" == --diff && $# -ge 2 && $# -le 3 ) ]] || usage
+[[ $# -lt 3 || "$3" == --all ]] || usage
 cd "$here"
 if [[ ! -d indexer/node_modules/oxc-parser ]]; then npm ci --prefix indexer; fi
 index=$(mktemp "${TMPDIR:-/tmp}/code-atlas.XXXXXXXX")
 trap 'rm -f "$index"' EXIT
 echo "Indexing $root" >&2
-node indexer/index.mjs "$root" > "$index"
+node indexer/index.mjs "$root" "$@" > "$index"
 swift run -c release Atlas "$index"
