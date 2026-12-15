@@ -17,6 +17,7 @@ final class ControlsPanelView: NSVisualEffectView {
 
     private let reviewRow = NSStackView(views: [])
     private let reviewLabel = NSTextField(labelWithString: "")
+    private let reviewReasonLabel = NSTextField(labelWithString: "")
     private let reviewPrevButton = ControlsPanelView.makeIconButton(
         symbol: "chevron.up", tooltip: "Previous change (P)", identifier: "review-prev-button")
     private let reviewNextButton = ControlsPanelView.makeIconButton(
@@ -24,11 +25,16 @@ final class ControlsPanelView: NSVisualEffectView {
     private var lastReviewText: String? = "__uninitialized__"
 
     var reviewText: String? { reviewRow.isHidden ? nil : reviewLabel.stringValue }
+    var reviewReasonText: String? { reviewReasonLabel.isHidden ? nil : reviewReasonLabel.stringValue }
 
     /// Shows where the reviewer is in the change, or hides the row when there is nothing to review.
-    func updateReview(text: String?, canPrevious: Bool, canNext: Bool) {
+    func updateReview(text: String?, reason: String?, canPrevious: Bool, canNext: Bool) {
         reviewPrevButton.isEnabled = canPrevious
         reviewNextButton.isEnabled = canNext
+        if reviewReasonLabel.stringValue != (reason ?? "") || reviewReasonLabel.isHidden != (reason == nil) {
+            reviewReasonLabel.stringValue = reason ?? ""
+            reviewReasonLabel.isHidden = reason == nil
+        }
         guard text != lastReviewText else { return }
         lastReviewText = text
         reviewRow.isHidden = text == nil
@@ -55,6 +61,13 @@ final class ControlsPanelView: NSVisualEffectView {
         reviewRow.alignment = .centerY
         reviewRow.spacing = 4
         reviewRow.isHidden = true
+        reviewReasonLabel.font = .systemFont(ofSize: 10.5)
+        reviewReasonLabel.textColor = .secondaryLabelColor
+        reviewReasonLabel.lineBreakMode = .byTruncatingTail
+        reviewReasonLabel.setAccessibilityLabel("Why this change is read now")
+        reviewReasonLabel.setAccessibilityIdentifier("review-reason-label")
+        reviewReasonLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 560).isActive = true
+        reviewReasonLabel.isHidden = true
     }
 
     private(set) var isExpanded = false
@@ -270,7 +283,7 @@ final class ControlsPanelView: NSVisualEffectView {
         setupDrawer()
 
         setupReviewRow()
-        let rootStack = NSStackView(views: [headerStack, reviewRow, drawerContainer])
+        let rootStack = NSStackView(views: [headerStack, reviewRow, reviewReasonLabel, drawerContainer])
         rootStack.orientation = .vertical
         rootStack.alignment = .leading
         rootStack.spacing = 8
@@ -384,7 +397,7 @@ final class ControlsPanelView: NSVisualEffectView {
             ("Fit / 100%", "0 / 1"),
             ("Focus symbol", "Click symbol / Esc"),
             ("Expand block", "E / ⇧E all / click ▸"),
-            ("Review changes", "N next / P previous"),
+            ("Review changes", "N next / P previous / M map"),
             ("History", "⌃O / ⌃I  or  ⌘[ / ⌘]"),
             ("Toggle panel", "?"),
         ]

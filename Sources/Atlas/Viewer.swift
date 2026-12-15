@@ -54,6 +54,7 @@ final class Viewer: NSView {
     private var focusAnim: FocusAnim?
     private var lastPointer: CGPoint?
     private var reviewIndex: Int?
+    private var visitedSteps: Set<String> = []
     private var focusTimer: Timer?
     private var _transitionFrameCount = 0
     private let hoverInspector: HoverInspectorView
@@ -388,6 +389,7 @@ final class Viewer: NSView {
 
         filteredIndex = pending.filteredIndex
         reviewIndex = nil
+        visitedSteps = []
         appliedHiddenLayers = pending.hiddenLayers
         atlasScene = pending.scene
         _filterRebuildCount += 1
@@ -486,10 +488,11 @@ final class Viewer: NSView {
                 reviewText! += "  ·  \(step.callers) \(step.callers == 1 ? "use" : "uses") outside the change"
             }
         } else if !steps.isEmpty {
-            reviewText = "\(steps.count) changes  ·  press N to start"
+            reviewText = "\(steps.count) changes  ·  N to start, M for the map"
         }
         controlsPanel.updateReview(
             text: reviewText,
+            reason: reviewIndex.map { ReviewReason.text(for: $0, in: steps) },
             canPrevious: (reviewIndex ?? 0) > 0,
             canNext: !steps.isEmpty && (reviewIndex ?? -1) < steps.count - 1)
     }
@@ -498,20 +501,20 @@ final class Viewer: NSView {
 
     private var reviewSteps: [AtlasReviewStep] { filteredIndex.review ?? [] }
     var reviewChipText: String? { controlsPanel.reviewText }
+    var reviewReasonText: String? { controlsPanel.reviewReasonText }
     var currentReviewStep: AtlasReviewStep? { reviewIndex.flatMap { reviewSteps.indices.contains($0) ? reviewSteps[$0] : nil } }
 
     /// Moves to the next (+1) or previous (-1) changed block in reading order and frames it.
     func stepReview(by delta: Int) {
-        let steps = reviewSteps
-        guard !steps.isEmpty else { return }
-        let target: Int
         if let current = reviewIndex {
-            target = current + delta
+            goToReviewStep(current + delta)
         } else if delta > 0 {
-            target = 0
-        } else {
-            return
+            goToReviewStep(0)
         }
+    }
+
+    func goToReviewStep(_ target: Int) {
+        let steps = reviewSteps
         guard steps.indices.contains(target) else { return }
         let step = steps[target]
         guard let rect = atlasScene.blockRect(file: step.file, startLine: step.startLine, endLine: step.endLine),
@@ -523,6 +526,8 @@ final class Viewer: NSView {
         hoverInspector.clear()
         pushJumpOrigin()
         reviewIndex = target
+        visitedSteps.insert(step.id)
+        syncReviewMap()
         atlasScene.setReviewHighlight(rect)
 
         // note: the top of the view is taken by the panel and the breadcrumb
@@ -538,17 +543,35 @@ final class Viewer: NSView {
             : rect.maxY + topInset / targetScale - bounds.height / (2 * targetScale)
         let dest = CGPoint(x: centerX, y: centerY)
 
-        if graphSymbol != nil {
-            // leaving focus: the two views share no coordinates, so there is nothing sensible to fly through
+        if let leaving = graphSymbol {
+            // from the map or a focus view the blocks fly back to their place in the files
+            let (graphCenter, graphScale) = (center, scale)
             stopAnimation()
+            ignoreMomentum = true
             graphSymbol = nil
             center = dest
             scale = targetScale
-            applySceneUpdate()
+            closeSymbolGraph(leaving, graphCenter: graphCenter, graphScale: graphScale)
         } else {
             animateCamera(to: dest, scale: targetScale)
         }
         updateHUD()
+    }
+
+    private func syncReviewMap() {
+        atlasScene.reviewMapState = (reviewSteps, reviewIndex, visitedSteps)
+    }
+
+    var isReviewMapOpen: Bool { graphSymbol == SymbolGraphIndex.reviewMapID }
+
+    /// Shows or leaves the map of the whole change.
+    func toggleReviewMap() {
+        if isReviewMapOpen {
+            exitSymbolGraph()
+        } else if !reviewSteps.isEmpty {
+            syncReviewMap()
+            openSymbolGraph(for: SymbolGraphIndex.reviewMapID)
+        }
     }
 
     private func clampScale(_ value: CGFloat) -> CGFloat {
@@ -811,6 +834,9 @@ final class Viewer: NSView {
             pushJumpOrigin()
             animateCamera(to: dest, scale: max(scale, Self.readingScale))
 
+        case .graphNode(let id) where isReviewMapOpen:
+            if let target = reviewSteps.firstIndex(where: { $0.id == id }) { goToReviewStep(target) }
+
         case .graphNode(let id):
             if let sourcePos = atlasScene.position(of: id, graphSymbol: nil), let prevSym = graphSymbol {
                 let prevCenter = center
@@ -980,6 +1006,9 @@ final class Viewer: NSView {
                 return true
             case "p" where !reviewSteps.isEmpty:
                 stepReview(by: -1)
+                return true
+            case "m" where !reviewSteps.isEmpty:
+                toggleReviewMap()
                 return true
             case "e" where graphSymbol != nil:
                 if flags == .shift { toggleAllFolds() } else { toggleFoldUnderPointer() }

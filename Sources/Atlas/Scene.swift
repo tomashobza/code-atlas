@@ -38,6 +38,10 @@ final class AtlasScene {
     private let symbolGraph: SymbolGraphIndex
     private var cachedNeighborhood: SymbolNeighborhood?
     private var reviewOutlineNode: SCNNode?
+    /// What the review map shows; set by the viewer whenever the review state changes.
+    var reviewMapState: (steps: [AtlasReviewStep], current: Int?, visited: Set<String>) = ([], nil, []) {
+        didSet { if cachedNeighborhood?.focusID == SymbolGraphIndex.reviewMapID { cachedNeighborhood = nil } }
+    }
     private static let maxGlyphBuildsPerPass = 6
     /// True when the last update left visible text unbuilt; the host should update again soon.
     private(set) var hasPendingGlyphWork = false
@@ -736,7 +740,14 @@ final class AtlasScene {
         if let cached = cachedNeighborhood, cached.focusID == symbolID {
             return cached
         }
-        guard let built = symbolGraph.neighborhood(for: symbolID, expanded: expandedGraphNodes) else { return nil }
+        let built: SymbolNeighborhood?
+        if symbolID == SymbolGraphIndex.reviewMapID {
+            built = symbolGraph.reviewMap(
+                steps: reviewMapState.steps, current: reviewMapState.current, visited: reviewMapState.visited)
+        } else {
+            built = symbolGraph.neighborhood(for: symbolID, expanded: expandedGraphNodes)
+        }
+        guard let built else { return nil }
         cachedNeighborhood = built
         return built
     }
@@ -902,7 +913,8 @@ final class AtlasScene {
                 if renderedCount < Self.maxVisibleGraphNodes {
                     renderedCount += 1
                     let key = CacheKey.graphSourceSheet(
-                        nodeData.id,
+                        // note: the header text is baked into the sheet, so it is part of the identity
+                        "\(nodeData.id)|\(nodeData.badgeText ?? "")|\(nodeData.foldLabel ?? "")",
                         nodeData.role,
                         Int(nodeData.frame.width.rounded()),
                         Int(nodeData.frame.height.rounded()),

@@ -12,7 +12,7 @@ struct ReviewSteppingTests {
         }
         let steps = [
             AtlasReviewStep(id: "src/rev-small.ts:3", file: "src/rev-small.ts", startLine: 3, endLine: 8, title: "small", added: 6, removed: 0, callers: 2),
-            AtlasReviewStep(id: "src/rev-tall.ts:1", file: "src/rev-tall.ts", startLine: 1, endLine: 400, title: "tall", added: 400, removed: 0, callers: 0),
+            AtlasReviewStep(id: "src/rev-tall.ts:1", file: "src/rev-tall.ts", startLine: 1, endLine: 400, title: "tall", added: 400, removed: 0, callers: 0, calls: ["src/rev-small.ts:3"]),
             AtlasReviewStep(id: "src/rev.test.ts:1", file: "src/rev.test.ts", startLine: 1, endLine: 4, title: "test", added: 4, removed: 0, callers: 0),
         ]
         return AtlasIndex(
@@ -44,7 +44,7 @@ struct ReviewSteppingTests {
 
         viewer.stepReview(by: -1)
         #expect(viewer.currentReviewStep == nil)
-        #expect(viewer.reviewChipText == "3 changes  ·  press N to start")
+        #expect(viewer.reviewChipText == "3 changes  ·  N to start, M for the map")
 
         viewer.stepReview(by: 1)
         settle(viewer)
@@ -74,6 +74,38 @@ struct ReviewSteppingTests {
         viewer.jumpBack()
         settle(viewer)
         #expect(abs(viewer.currentCenter.x - start.0.x) < 1 && abs(viewer.currentScale - start.1) < 0.001)
+    }
+
+    @Test("The review map shows every step with its call arrows, and clicking a block goes to that step")
+    @MainActor
+    func reviewMap() {
+        let index = makeIndex()
+        let viewer = makeViewer(index)
+        viewer.toggleReviewMap()
+        viewer.cancelTransition()
+        #expect(viewer.isReviewMapOpen)
+
+        let scene = AtlasScene(index: index)
+        scene.reviewMapState = (index.review!, nil, [])
+        let map = scene.symbolNeighborhood(for: SymbolGraphIndex.reviewMapID)!
+        #expect(map.nodes.map(\.name) == ["small", "tall", "test"])
+        #expect(map.edges.count == 1)
+        // small is called by tall, so it sits to its left; the unconnected test sits below both
+        #expect(map.nodes[0].frame.maxX < map.nodes[1].frame.minX)
+        #expect(map.nodes[2].frame.maxY < min(map.nodes[0].frame.minY, map.nodes[1].frame.minY))
+        #expect(map.nodes[0].sourceBlock?.diffMarks.allSatisfy { $0 == 43 } == true)
+
+        let tall = map.nodes[1].frame
+        viewer.handleClick(at: viewer.worldToScreen(CGPoint(x: tall.midX, y: tall.minY + 10)))
+        viewer.cancelTransition()
+        #expect(!viewer.isReviewMapOpen)
+        #expect(viewer.currentReviewStep?.title == "tall")
+        #expect(viewer.reviewReasonText == "read after what it calls: small (1)")
+
+        // the map now marks where you are and what you have seen
+        scene.reviewMapState = (index.review!, 1, ["src/rev-tall.ts:1"])
+        let after = scene.symbolNeighborhood(for: SymbolGraphIndex.reviewMapID)!
+        #expect(after.nodes[1].role == .focus && after.nodes[1].badgeText?.hasSuffix("seen") == true)
     }
 
     @Test("Without review data nothing steps, and hidden layers drop their steps")

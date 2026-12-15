@@ -324,6 +324,63 @@ struct SymbolGraphIndex {
         return callNeighborhood(for: focusMeta)
     }
 
+    static let reviewMapID = "atlas:review-map"
+    private static let reviewMapBlockLines = 12
+
+    /// The whole change as one graph: a block per review step, arrows from a block to the blocks that call it.
+    func reviewMap(steps: [AtlasReviewStep], current: Int?, visited: Set<String>) -> SymbolNeighborhood? {
+        guard !steps.isEmpty else { return nil }
+        let blocks: [AtlasSourceBlock?] = steps.map { step in
+            guard let src = fileLines[step.file] else { return nil }
+            let marks = fileMarks[step.file] ?? []
+            let end = min(step.endLine, src.count)
+            // open on the first changed line of the step, with a couple of lines of lead-in
+            var first = step.startLine
+            for n in step.startLine...max(step.startLine, end) where marks.indices.contains(n - 1) {
+                if marks[n - 1] == 43 || marks[n - 1] == 45 {
+                    first = n
+                    break
+                }
+            }
+            let from = end - step.startLine < Self.reviewMapBlockLines ? step.startLine : max(step.startLine, first - 2)
+            return withDiffMarks(Self.makeSourceBlock(
+                file: step.file, fileSrc: src, startLine: from,
+                endLine: min(end, from + Self.reviewMapBlockLines - 1), highlightLine: first))
+        }
+        let layout = ReviewMapLayout.layout(steps.enumerated().map { i, step in
+            ReviewMapLayout.Input(
+                id: step.id, file: step.file, calls: step.calls ?? [],
+                size: Self.nodeSize(for: blocks[i], isFocus: false))
+        })
+        var nodes: [SymbolGraphNode] = []
+        var posBySymbol: [String: CGPoint] = [:]
+        var indexOf: [String: Int] = [:]
+        for (i, step) in steps.enumerated() {
+            let seen = visited.contains(step.id) ? "  ·  seen" : ""
+            let tag = "\(i + 1)  ·  \(step.title)  +\(step.added) −\(step.removed)\(seen)"
+            nodes.append(SymbolGraphNode(
+                id: step.id, name: step.title, kind: "function", filePath: step.file,
+                fileTag: Self.fileTagWithLine(step.file, line: step.startLine),
+                fileColor: SymbolGraphPalette.fileTagColor(step.file),
+                kindColor: SymbolGraphPalette.kindColor("function"),
+                role: i == current ? .focus : .incoming, frame: layout.frames[i], line: step.startLine,
+                badgeText: tag, subtitle: tag, sourceBlock: blocks[i]))
+            posBySymbol[step.id] = CGPoint(x: layout.frames[i].midX, y: layout.frames[i].midY)
+            if indexOf[step.id] == nil { indexOf[step.id] = i }
+        }
+        var edges: [SymbolGraphEdge] = []
+        for (i, step) in steps.enumerated() {
+            for id in step.calls ?? [] {
+                // note: only forward edges are drawn; a cycle's back edge would run right to left across the map
+                guard let callee = indexOf[id], callee < i else { continue }
+                edges.append(Self.makeEdge(from: callee, to: i, weight: 1, nodes: nodes))
+            }
+        }
+        return SymbolNeighborhood(
+            focusID: Self.reviewMapID, focusName: "Review map", nodes: nodes, edges: edges,
+            bounds: layout.bounds.insetBy(dx: -64, dy: -64), posBySymbol: posBySymbol)
+    }
+
     private func withDiffMarks(_ block: AtlasSourceBlock?) -> AtlasSourceBlock? {
         guard var block, let marks = fileMarks[block.file] else { return block }
         let lo = block.firstLine - 1

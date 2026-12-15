@@ -682,7 +682,7 @@ test("--diff folds unchanged code away and keeps the changed function whole", ()
   );
   assert.deepEqual(refs.filter((r) => r.to === "a.ts#target").map((r) => r.line), [9]);
   assert.deepEqual(review, [
-    { id: "a.ts#target", file: "a.ts", startLine: 2, endLine: 6, title: "target", symbol: "a.ts#target", added: 2, removed: 1, callers: 1 },
+    { id: "a.ts#target", file: "a.ts", startLine: 2, endLine: 6, title: "target", symbol: "a.ts#target", added: 2, removed: 1, callers: 1, calls: [] },
   ]);
 });
 
@@ -736,8 +736,11 @@ test("--diff orders review steps callee before caller, cycles by position, tests
   });
   const root = diffRepo(make(1), make(2));
   const { review } = indexDirectory(root, { diffBase: "main" });
-  assert.deepEqual(review.map((s) => s.title), ["a.ts:1", "leaf", "mid", "top", "ping", "pong", "check"]);
-  assert.deepEqual(review[0], { id: "src/a.ts:1", file: "src/a.ts", startLine: 1, endLine: 2, title: "a.ts:1", added: 1, removed: 1, callers: 0 });
+  assert.deepEqual(review.map((s) => s.title), ["a.ts (top level)", "leaf", "mid", "top", "ping", "pong", "check"]);
+  assert.deepEqual(review[0], { id: "src/a.ts:1", file: "src/a.ts", startLine: 1, endLine: 2, title: "a.ts (top level)", added: 1, removed: 1, callers: 0, calls: [] });
+  assert.deepEqual(review.map((s) => s.calls.length), [0, 0, 1, 1, 1, 1, 1]);
+  assert.deepEqual(review[3].calls, ["src/a.ts#mid"]);
+  assert.deepEqual(review[4].calls, ["src/loop.ts#pong"]);
   // --all keeps whole files but reads in the same order
   assert.deepEqual(indexDirectory(root, { diffBase: "main", all: true }).review.map((s) => s.title), review.map((s) => s.title));
 });

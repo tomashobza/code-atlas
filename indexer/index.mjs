@@ -1222,7 +1222,7 @@ function applyDiff(absRoot, index, base, keepUnchanged) {
   const changedFiles = index.files.filter((f) => lineMaps.has(f.path)).sort(byPath);
   const plan = planReview(index, changedFiles);
   if (keepUnchanged) {
-    index.review = plan.steps.map(({ key, calls, ...step }) => step);
+    index.review = plan.steps.map(({ key, sites, ...step }) => step);
     return;
   }
 
@@ -1262,7 +1262,7 @@ function applyDiff(absRoot, index, base, keepUnchanged) {
   };
   index.calls = index.calls.filter(keep);
   index.refs = index.refs.filter(keep);
-  index.review = plan.steps.map(({ key, calls, sites, ...step }) => {
+  index.review = plan.steps.map(({ key, sites, ...step }) => {
     const { anyMap } = foldMaps.get(step.file);
     return { ...step, startLine: anyMap[step.startLine], endLine: anyMap[step.endLine] };
   });
@@ -1273,7 +1273,6 @@ const LONG_BLOCK_CONTEXT = 12;
 const LOOSE_CONTEXT = 6;
 const MIN_FOLD = 4;
 const MAX_PULLED_SITES = 8;
-const RUN_GAP = 3;
 const IMPORT_LINE_RE = /^\s*import\b/;
 const TEST_PATH_RE = /(^|\/)(tests?|__tests__|e2e)\/|\.(test|spec)\.[cm]?[jt]sx?$/;
 
@@ -1315,7 +1314,6 @@ function planReview(index, changedFiles) {
     const owner = new Array(count + 2).fill(null);
     const local = new Map();
     let run = null;
-    let lastLoose = -Infinity;
     for (let n = 1; n <= count; n++) {
       const mark = file.diff[n - 1];
       if (mark === " ") continue;
@@ -1331,14 +1329,12 @@ function planReview(index, changedFiles) {
           stepOfSymbol.set(block.id, step);
         }
       } else {
-        if (!run || n - lastLoose > RUN_GAP + 1) {
-          let realLine = 0;
-          for (let k = n; k <= count && !realLine; k++) realLine = file.realLines[k - 1];
-          run = { key: `${file.path}:${n}`, id: `${file.path}:${n}`, file: file.path, startLine: n, endLine: n, title: `${path.posix.basename(file.path)}:${realLine || 1}`, added: 0, removed: 0 };
+        // imports, constants and other edits outside functions are one stop per file, not one per line
+        if (!run) {
+          run = { key: `${file.path}:${n}`, id: `${file.path}:${n}`, file: file.path, startLine: n, endLine: n, title: `${path.posix.basename(file.path)} (top level)`, added: 0, removed: 0 };
           local.set(run.key, run);
         }
         run.endLine = n;
-        lastLoose = n;
         step = run;
       }
       if (mark === "+") step.added++;
@@ -1374,7 +1370,8 @@ function planReview(index, changedFiles) {
     if (IMPORT_LINE_RE.test(linesOf.get(ref.file)?.[ref.line - 1] ?? "")) continue;
     if (mask && mask[ref.line]) {
       const caller = stepAtLine.get(ref.file)[ref.line];
-      if (caller && caller !== target) caller.calls.add(target);
+      // note: a name match is a guess, and a guessed edge would reorder the whole review
+      if (caller && caller !== target && !ref.inferred) caller.calls.add(target);
       continue;
     }
     const siteKey = `${ref.file}\0${ref.line}`;
@@ -1427,7 +1424,12 @@ function planReview(index, changedFiles) {
   for (const step of [...steps.filter((s) => !isTest(s)), ...steps.filter(isTest)]) {
     if (!state.has(step)) visit(step);
   }
-  return { steps: [...ordered.filter((s) => !isTest(s)), ...ordered.filter(isTest)], keep };
+  const final = [...ordered.filter((s) => !isTest(s)), ...ordered.filter(isTest)];
+  const position = new Map(final.map((step, i) => [step, i]));
+  for (const step of final) {
+    step.calls = [...step.calls].sort((a, b) => position.get(a) - position.get(b)).map((callee) => callee.id);
+  }
+  return { steps: final, keep };
 }
 
 /**

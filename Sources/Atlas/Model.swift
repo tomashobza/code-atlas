@@ -20,6 +20,8 @@ struct AtlasReviewStep: Codable, Equatable {
     let added, removed: Int
     /// References to this block from code the change did not touch (not capped).
     let callers: Int
+    /// Ids of the other steps this block calls or uses, in review order. Empty when it stands alone.
+    var calls: [String]? = nil
 }
 struct AtlasFile: Codable {
     let path: String
