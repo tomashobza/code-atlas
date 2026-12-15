@@ -154,4 +154,93 @@ struct NeighborhoodTransitionTests {
         #expect(!viewer.isTransitionActive)
         #expect(viewer.transitionOverlayView.isHidden)
     }
+
+    @Test("Planner uses live scene snapshot crops for source blocks and falls back to crossfade when snapshot is absent")
+    func snapshotCropSourceBlocksAndCrossfadeFallback() {
+        let index = makeIndex()
+        let scene = AtlasScene(index: index)
+        guard let neighborhood = scene.symbolNeighborhood(for: "src/alpha.ts::mid") else {
+            Issue.record("Expected neighborhood for src/alpha.ts::mid")
+            return
+        }
+        let viewport = CGSize(width: 1180, height: 780)
+        let (graphCenter, graphScale) = scene.initialCamera(graphSymbol: "src/alpha.ts::mid", viewport: viewport)
+        let bg = NSColor(srgbRed: 0.055, green: 0.067, blue: 0.090, alpha: 1.0)
+
+        // Without a destination snapshot, forward transition falls back to a clean crossfade (0 bespoke card items).
+        let fallbackPlan = NeighborhoodTransitionPlanner.makePlan(
+            direction: .atlasToGraph,
+            neighborhood: neighborhood,
+            atlasCenter: .zero,
+            atlasScale: 1.0,
+            graphCenter: graphCenter,
+            graphScale: graphScale,
+            viewport: viewport,
+            backgroundColor: bg,
+            backdropImage: nil,
+            destinationSnapshot: nil,
+            reduceMotion: false,
+            atlasPosition: { scene.position(of: $0, graphSymbol: nil) }
+        )
+        #expect(fallbackPlan.items.isEmpty)
+        #expect(fallbackPlan.edges.isEmpty)
+
+        // With a synthetic live scene snapshot, every visible node gets a cropped block image with matching dimensions.
+        let scale = 2
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: Int(viewport.width) * scale,
+            height: Int(viewport.height) * scale,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ), let snapshot = ctx.makeImage() else {
+            Issue.record("Failed to create synthetic snapshot")
+            return
+        }
+
+        let forwardPlan = NeighborhoodTransitionPlanner.makePlan(
+            direction: .atlasToGraph,
+            neighborhood: neighborhood,
+            atlasCenter: .zero,
+            atlasScale: 1.0,
+            graphCenter: graphCenter,
+            graphScale: graphScale,
+            viewport: viewport,
+            backgroundColor: bg,
+            backdropImage: snapshot,
+            destinationSnapshot: snapshot,
+            reduceMotion: false,
+            atlasPosition: { scene.position(of: $0, graphSymbol: nil) }
+        )
+        #expect(forwardPlan.items.count == neighborhood.nodes.count)
+        for item in forwardPlan.items {
+            #expect(item.graphBlockImage != nil)
+            let expectedW = Int((item.endRect.width * CGFloat(scale)).rounded())
+            let expectedH = Int((item.endRect.height * CGFloat(scale)).rounded())
+            #expect(abs((item.graphBlockImage?.width ?? 0) - expectedW) <= 1)
+            #expect(abs((item.graphBlockImage?.height ?? 0) - expectedH) <= 1)
+        }
+
+        let reversePlan = NeighborhoodTransitionPlanner.makePlan(
+            direction: .graphToAtlas,
+            neighborhood: neighborhood,
+            atlasCenter: .zero,
+            atlasScale: 1.0,
+            graphCenter: graphCenter,
+            graphScale: graphScale,
+            viewport: viewport,
+            backgroundColor: bg,
+            backdropImage: snapshot,
+            destinationSnapshot: nil,
+            reduceMotion: false,
+            atlasPosition: { scene.position(of: $0, graphSymbol: nil) }
+        )
+        #expect(reversePlan.items.count == neighborhood.nodes.count)
+        for item in reversePlan.items {
+            #expect(item.graphBlockImage != nil)
+        }
+    }
 }

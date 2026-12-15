@@ -17,6 +17,17 @@ enum AtlasHitTarget: Equatable {
     }
 }
 
+struct AtlasSourceBlock: Equatable {
+    let file: String
+    let firstLine: Int
+    let lines: [String]
+    let highlightLine: Int
+
+    var lastLine: Int {
+        firstLine + max(0, lines.count - 1)
+    }
+}
+
 struct SymbolGraphNode {
     enum Role: Hashable {
         case incoming
@@ -38,6 +49,7 @@ struct SymbolGraphNode {
     let excerpt: String?
     let badgeText: String?
     let subtitle: String?
+    var sourceBlock: AtlasSourceBlock? = nil
 
     init(
         id: String,
@@ -52,7 +64,8 @@ struct SymbolGraphNode {
         line: Int? = nil,
         excerpt: String? = nil,
         badgeText: String? = nil,
-        subtitle: String? = nil
+        subtitle: String? = nil,
+        sourceBlock: AtlasSourceBlock? = nil
     ) {
         self.id = id
         self.name = name
@@ -67,6 +80,7 @@ struct SymbolGraphNode {
         self.excerpt = excerpt
         self.badgeText = badgeText
         self.subtitle = subtitle
+        self.sourceBlock = sourceBlock
     }
 }
 
@@ -119,6 +133,10 @@ struct SymbolNeighborhood {
 
 struct SymbolGraphIndex {
     static let maxReferenceSites = 12
+    static let maxFocusBlockLines = 24
+    static let maxReferenceBlockLines = 16
+    private static let topLevelContextRadius = 2
+    private static let maxBlockScanLines = 120
     private static let siteIDPrefix = "ref-site:"
 
     private struct SymbolMeta {
@@ -126,13 +144,27 @@ struct SymbolGraphIndex {
         let name: String
         let kind: String
         let filePath: String
+        let startLine: Int?
+        let endLine: Int?
         let declarationLine: Int?
+    }
+
+    private struct CallPair: Hashable {
+        let from: String
+        let to: String
+    }
+
+    private enum ColumnSide {
+        case left
+        case right
     }
 
     private let symbols: [String: SymbolMeta]
     private let fileLines: [String: [String]]
+    private let fileSymbols: [String: [AtlasSymbol]]
     private let incoming: [String: [String: Int]]
     private let outgoing: [String: [String: Int]]
+    private let callLineByPair: [CallPair: (file: String, line: Int)]
     private let refs: [AtlasReference]?
     private let refIndicesByTarget: [String: [Int]]
 
@@ -141,15 +173,20 @@ struct SymbolGraphIndex {
         metaByID.reserveCapacity(index.files.reduce(0) { $0 + $1.symbols.count })
         var linesByFile: [String: [String]] = [:]
         linesByFile.reserveCapacity(index.files.count)
+        var symbolsByFile: [String: [AtlasSymbol]] = [:]
+        symbolsByFile.reserveCapacity(index.files.count)
 
         for file in index.files {
             linesByFile[file.path] = file.lines
+            symbolsByFile[file.path] = file.symbols
             for sym in file.symbols where metaByID[sym.id] == nil {
                 metaByID[sym.id] = SymbolMeta(
                     id: sym.id,
                     name: sym.name,
                     kind: sym.kind,
                     filePath: file.path,
+                    startLine: sym.startLine,
+                    endLine: sym.endLine,
                     declarationLine: sym.nameLine ?? sym.startLine
                 )
             }
@@ -157,6 +194,7 @@ struct SymbolGraphIndex {
 
         var inMap: [String: [String: Int]] = [:]
         var outMap: [String: [String: Int]] = [:]
+        var firstCallLine: [CallPair: (file: String, line: Int)] = [:]
 
         for call in index.calls {
             if metaByID[call.from] == nil {
@@ -165,6 +203,8 @@ struct SymbolGraphIndex {
                     name: Self.fallbackSymbolName(call.from),
                     kind: "function",
                     filePath: call.file,
+                    startLine: nil,
+                    endLine: nil,
                     declarationLine: nil
                 )
             }
@@ -174,12 +214,18 @@ struct SymbolGraphIndex {
                     name: Self.fallbackSymbolName(call.to),
                     kind: "function",
                     filePath: "",
+                    startLine: nil,
+                    endLine: nil,
                     declarationLine: nil
                 )
             }
             guard call.from != call.to else { continue }
             outMap[call.from, default: [:]][call.to, default: 0] += 1
             inMap[call.to, default: [:]][call.from, default: 0] += 1
+            let pair = CallPair(from: call.from, to: call.to)
+            if firstCallLine[pair] == nil {
+                firstCallLine[pair] = (file: call.file, line: call.line)
+            }
         }
 
         var groupedRefs: [String: [Int]] = [:]
@@ -191,6 +237,8 @@ struct SymbolGraphIndex {
                         name: Self.fallbackSymbolName(ref.to),
                         kind: "symbol",
                         filePath: "",
+                        startLine: nil,
+                        endLine: nil,
                         declarationLine: nil
                     )
                 }
@@ -200,8 +248,10 @@ struct SymbolGraphIndex {
 
         self.symbols = metaByID
         self.fileLines = linesByFile
+        self.fileSymbols = symbolsByFile
         self.incoming = inMap
         self.outgoing = outMap
+        self.callLineByPair = firstCallLine
         self.refs = index.refs
         self.refIndicesByTarget = groupedRefs
     }
@@ -256,12 +306,9 @@ struct SymbolGraphIndex {
         let rankedIndices = rankReferenceSites(uniqueIndices, allRefs: allRefs, focusFile: focusMeta.filePath)
         let shownIndices = Array(rankedIndices.prefix(Self.maxReferenceSites))
 
-        let focusW: CGFloat = 360
-        let focusH: CGFloat = 104
-        let siteW: CGFloat = 340
-        let siteH: CGFloat = 84
-        let colGap: CGFloat = 160
-        let rowGap: CGFloat = 18
+        let colGap: CGFloat = 180
+        let subColGap: CGFloat = 48
+        let rowGap: CGFloat = 28
 
         var nodes: [SymbolGraphNode] = []
         nodes.reserveCapacity(1 + shownIndices.count)
@@ -273,6 +320,8 @@ struct SymbolGraphIndex {
             : SymbolGraphPalette.fileTagColor(focusMeta.filePath)
         let focusFileTag = Self.fileTagWithLine(focusMeta.filePath, line: focusMeta.declarationLine)
         let focusExcerpt = focusMeta.declarationLine.flatMap { sourceExcerpt(file: focusMeta.filePath, line: $0, focusColumn: nil) }
+        let focusBlock = declarationSourceBlock(for: focusMeta, maxLines: Self.maxFocusBlockLines)
+        let focusSize = Self.nodeSize(for: focusBlock, isFocus: true)
         let totalLabel: String
         if totalRefs > shownIndices.count {
             totalLabel = "\(shownIndices.count) of \(totalRefs) refs"
@@ -280,7 +329,12 @@ struct SymbolGraphIndex {
             totalLabel = totalRefs == 1 ? "1 ref" : "\(totalRefs) refs"
         }
 
-        let focusFrame = CGRect(x: -focusW * 0.5, y: -focusH * 0.5, width: focusW, height: focusH)
+        let focusFrame = CGRect(
+            x: -focusSize.width * 0.5,
+            y: -focusSize.height * 0.5,
+            width: focusSize.width,
+            height: focusSize.height
+        )
         let focusNode = SymbolGraphNode(
             id: focusMeta.id,
             name: focusMeta.name,
@@ -294,7 +348,8 @@ struct SymbolGraphIndex {
             line: focusMeta.declarationLine,
             excerpt: focusExcerpt,
             badgeText: "focus",
-            subtitle: totalLabel
+            subtitle: totalLabel,
+            sourceBlock: focusBlock
         )
         nodes.append(focusNode)
         posBySymbol[focusNode.id] = CGPoint(x: focusFrame.midX, y: focusFrame.midY)
@@ -304,15 +359,25 @@ struct SymbolGraphIndex {
         edges.reserveCapacity(shownIndices.count)
 
         if !shownIndices.isEmpty {
-            let colH = CGFloat(shownIndices.count) * siteH + CGFloat(max(0, shownIndices.count - 1)) * rowGap
-            let startTopY = colH * 0.5
-            let x = focusFrame.minX - colGap - siteW
+            let siteBlocks: [AtlasSourceBlock?] = shownIndices.map { refIdx in
+                let ref = allRefs[refIdx]
+                return referenceSourceBlock(file: ref.file, line: ref.line, enclosingSymbolID: ref.from)
+            }
+            let siteSizes = siteBlocks.map { Self.nodeSize(for: $0, isFocus: false) }
+            let siteFrames = Self.layoutSideColumns(
+                sizes: siteSizes,
+                side: .left,
+                focusFrame: focusFrame,
+                colGap: colGap,
+                subColGap: subColGap,
+                rowGap: rowGap
+            )
 
             for (row, refIdx) in shownIndices.enumerated() {
                 let ref = allRefs[refIdx]
                 let siteID = Self.siteID(for: refIdx)
-                let topY = startTopY - CGFloat(row) * (siteH + rowGap)
-                let rect = CGRect(x: x, y: topY - siteH, width: siteW, height: siteH)
+                let rect = siteFrames[row]
+                let block = siteBlocks[row]
 
                 let isTopLevel = ref.from == nil
                 let ownerMeta = ref.from.flatMap { symbols[$0] }
@@ -350,7 +415,8 @@ struct SymbolGraphIndex {
                     frame: rect,
                     line: ref.line,
                     excerpt: excerpt,
-                    badgeText: isTopLevel ? "top-level" : "ref"
+                    badgeText: isTopLevel ? "top-level" : "ref",
+                    sourceBlock: block
                 )
                 nodes.append(node)
                 posBySymbol[siteID] = CGPoint(x: rect.midX, y: rect.midY)
@@ -359,7 +425,7 @@ struct SymbolGraphIndex {
             }
         }
 
-        let paddedBounds = bounds.isNull ? .zero : bounds.insetBy(dx: -48, dy: -48)
+        let paddedBounds = bounds.isNull ? .zero : bounds.insetBy(dx: -64, dy: -64)
         return SymbolNeighborhood(
             focusID: focusMeta.id,
             focusName: focusMeta.name,
@@ -504,12 +570,9 @@ struct SymbolGraphIndex {
         let inSet = Set(inIDs)
         let outOnlyIDs = outWeights.keys.filter { !inSet.contains($0) }.sorted { sortMeta($0, $1) }
 
-        let nodeW: CGFloat = 224
-        let nodeH: CGFloat = 64
-        let colGap: CGFloat = 150
-        let subColGap: CGFloat = 36
-        let rowGap: CGFloat = 22
-        let maxRowsPerSubCol = 12
+        let colGap: CGFloat = 180
+        let subColGap: CGFloat = 48
+        let rowGap: CGFloat = 28
 
         var nodes: [SymbolGraphNode] = []
         nodes.reserveCapacity(1 + inIDs.count + outOnlyIDs.count)
@@ -517,12 +580,19 @@ struct SymbolGraphIndex {
         var posBySymbol: [String: CGPoint] = [:]
         var bounds = CGRect.null
 
-        func appendNode(_ meta: SymbolMeta, role: SymbolGraphNode.Role, frame: CGRect) {
+        func appendNode(
+            _ meta: SymbolMeta,
+            role: SymbolGraphNode.Role,
+            frame: CGRect,
+            block: AtlasSourceBlock?
+        ) {
             let idx = nodes.count
-            let fileTag = Self.shortFileTag(meta.filePath)
+            let highlightLine = block?.highlightLine ?? meta.declarationLine
+            let fileTag = Self.fileTagWithLine(meta.filePath, line: highlightLine)
             let fileColor = meta.filePath.isEmpty
                 ? SymbolGraphPalette.mutedText
                 : SymbolGraphPalette.fileTagColor(meta.filePath)
+            let excerpt = highlightLine.flatMap { sourceExcerpt(file: meta.filePath, line: $0, focusColumn: nil) }
             let node = SymbolGraphNode(
                 id: meta.id,
                 name: meta.name,
@@ -532,7 +602,10 @@ struct SymbolGraphIndex {
                 fileColor: fileColor,
                 kindColor: SymbolGraphPalette.kindColor(meta.kind),
                 role: role,
-                frame: frame
+                frame: frame,
+                line: highlightLine,
+                excerpt: excerpt,
+                sourceBlock: block
             )
             nodes.append(node)
             indexByID[meta.id] = idx
@@ -541,43 +614,58 @@ struct SymbolGraphIndex {
         }
 
         // Center: focused symbol
-        let focusFrame = CGRect(x: -nodeW * 0.5, y: -nodeH * 0.5, width: nodeW, height: nodeH)
-        appendNode(focusMeta, role: .focus, frame: focusFrame)
+        let focusBlock = declarationSourceBlock(for: focusMeta, maxLines: Self.maxFocusBlockLines)
+        let focusSize = Self.nodeSize(for: focusBlock, isFocus: true)
+        let focusFrame = CGRect(
+            x: -focusSize.width * 0.5,
+            y: -focusSize.height * 0.5,
+            width: focusSize.width,
+            height: focusSize.height
+        )
+        appendNode(focusMeta, role: .focus, frame: focusFrame, block: focusBlock)
 
         // Left: incoming callers (and bidirectional neighbors)
-        if !inIDs.isEmpty {
-            let subCols = max(1, (inIDs.count + maxRowsPerSubCol - 1) / maxRowsPerSubCol)
-            let rowsPerCol = (inIDs.count + subCols - 1) / subCols
-            let colH = CGFloat(rowsPerCol) * nodeH + CGFloat(max(0, rowsPerCol - 1)) * rowGap
-            let startTopY = colH * 0.5
-
-            for (i, id) in inIDs.enumerated() {
-                guard let meta = symbols[id] else { continue }
-                let sc = i / rowsPerCol
-                let r = i % rowsPerCol
-                let x = focusFrame.minX - colGap - nodeW - CGFloat(sc) * (nodeW + subColGap)
-                let topY = startTopY - CGFloat(r) * (nodeH + rowGap)
-                let rect = CGRect(x: x, y: topY - nodeH, width: nodeW, height: nodeH)
-                let role: SymbolGraphNode.Role = outWeights[id] != nil ? .bidirectional : .incoming
-                appendNode(meta, role: role, frame: rect)
+        let inMetas = inIDs.compactMap { symbols[$0] }
+        if !inMetas.isEmpty {
+            let inBlocks: [AtlasSourceBlock?] = inMetas.map { meta in
+                if let callLoc = callLineByPair[CallPair(from: meta.id, to: focusID)],
+                   let block = referenceSourceBlock(file: callLoc.file, line: callLoc.line, enclosingSymbolID: meta.id) {
+                    return block
+                }
+                return declarationSourceBlock(for: meta, maxLines: Self.maxReferenceBlockLines)
+            }
+            let inSizes = inBlocks.map { Self.nodeSize(for: $0, isFocus: false) }
+            let inFrames = Self.layoutSideColumns(
+                sizes: inSizes,
+                side: .left,
+                focusFrame: focusFrame,
+                colGap: colGap,
+                subColGap: subColGap,
+                rowGap: rowGap
+            )
+            for (i, meta) in inMetas.enumerated() {
+                let role: SymbolGraphNode.Role = outWeights[meta.id] != nil ? .bidirectional : .incoming
+                appendNode(meta, role: role, frame: inFrames[i], block: inBlocks[i])
             }
         }
 
         // Right: outgoing callees
-        if !outOnlyIDs.isEmpty {
-            let subCols = max(1, (outOnlyIDs.count + maxRowsPerSubCol - 1) / maxRowsPerSubCol)
-            let rowsPerCol = (outOnlyIDs.count + subCols - 1) / subCols
-            let colH = CGFloat(rowsPerCol) * nodeH + CGFloat(max(0, rowsPerCol - 1)) * rowGap
-            let startTopY = colH * 0.5
-
-            for (i, id) in outOnlyIDs.enumerated() {
-                guard let meta = symbols[id] else { continue }
-                let sc = i / rowsPerCol
-                let r = i % rowsPerCol
-                let x = focusFrame.maxX + colGap + CGFloat(sc) * (nodeW + subColGap)
-                let topY = startTopY - CGFloat(r) * (nodeH + rowGap)
-                let rect = CGRect(x: x, y: topY - nodeH, width: nodeW, height: nodeH)
-                appendNode(meta, role: .outgoing, frame: rect)
+        let outMetas = outOnlyIDs.compactMap { symbols[$0] }
+        if !outMetas.isEmpty {
+            let outBlocks: [AtlasSourceBlock?] = outMetas.map {
+                declarationSourceBlock(for: $0, maxLines: Self.maxReferenceBlockLines)
+            }
+            let outSizes = outBlocks.map { Self.nodeSize(for: $0, isFocus: false) }
+            let outFrames = Self.layoutSideColumns(
+                sizes: outSizes,
+                side: .right,
+                focusFrame: focusFrame,
+                colGap: colGap,
+                subColGap: subColGap,
+                rowGap: rowGap
+            )
+            for (i, meta) in outMetas.enumerated() {
+                appendNode(meta, role: .outgoing, frame: outFrames[i], block: outBlocks[i])
             }
         }
 
@@ -594,7 +682,7 @@ struct SymbolGraphIndex {
             edges.append(Self.makeEdge(from: focusIdx, to: v, weight: w, nodes: nodes))
         }
 
-        let paddedBounds = bounds.isNull ? .zero : bounds.insetBy(dx: -48, dy: -48)
+        let paddedBounds = bounds.isNull ? .zero : bounds.insetBy(dx: -64, dy: -64)
         return SymbolNeighborhood(
             focusID: focusID,
             focusName: focusMeta.name,
@@ -603,6 +691,423 @@ struct SymbolGraphIndex {
             bounds: paddedBounds,
             posBySymbol: posBySymbol
         )
+    }
+
+    // MARK: - Source Block Extraction & Variable Layout
+
+    private func declarationSourceBlock(for meta: SymbolMeta, maxLines: Int) -> AtlasSourceBlock? {
+        guard !meta.filePath.isEmpty, let fileSrc = fileLines[meta.filePath], !fileSrc.isEmpty else {
+            return nil
+        }
+
+        if let start = meta.startLine, let end = meta.endLine {
+            let clampedStart = max(1, min(start, fileSrc.count))
+            let clampedEnd = max(clampedStart, min(end, fileSrc.count))
+            let highlight = max(clampedStart, min(meta.declarationLine ?? clampedStart, clampedEnd))
+            let range = Self.boundedDeclarationRange(
+                start: clampedStart,
+                end: clampedEnd,
+                highlight: highlight,
+                maxLines: maxLines
+            )
+            return Self.makeSourceBlock(
+                file: meta.filePath,
+                fileSrc: fileSrc,
+                startLine: range.lowerBound,
+                endLine: range.upperBound,
+                highlightLine: highlight
+            )
+        }
+
+        if let declLine = meta.declarationLine, declLine >= 1, declLine <= fileSrc.count {
+            return topLevelSourceBlock(file: meta.filePath, line: declLine, maxLines: maxLines)
+        }
+
+        return nil
+    }
+
+    private func referenceSourceBlock(file: String, line: Int, enclosingSymbolID: String?) -> AtlasSourceBlock? {
+        guard !file.isEmpty, let fileSrc = fileLines[file], line >= 1, line <= fileSrc.count else {
+            return nil
+        }
+
+        if let ownerID = enclosingSymbolID,
+           let owner = symbols[ownerID],
+           owner.filePath == file,
+           let start = owner.startLine,
+           let end = owner.endLine {
+            let clampedStart = max(1, min(start, fileSrc.count))
+            let clampedEnd = max(clampedStart, min(end, fileSrc.count))
+            if line >= clampedStart && line <= clampedEnd {
+                let range = Self.boundedRangeAround(
+                    target: line,
+                    within: clampedStart...clampedEnd,
+                    maxLines: Self.maxReferenceBlockLines
+                )
+                return Self.makeSourceBlock(
+                    file: file,
+                    fileSrc: fileSrc,
+                    startLine: range.lowerBound,
+                    endLine: range.upperBound,
+                    highlightLine: line
+                )
+            }
+        }
+
+        return topLevelSourceBlock(file: file, line: line, maxLines: Self.maxReferenceBlockLines)
+    }
+
+    private func topLevelSourceBlock(file: String, line: Int, maxLines: Int) -> AtlasSourceBlock? {
+        guard let fileSrc = fileLines[file], line >= 1, line <= fileSrc.count else {
+            return nil
+        }
+
+        // 1. Prefer nearest enclosing brace block (e.g. test(...) { ... } or multi-line object/import)
+        if let braceRange = Self.enclosingBraceRange(in: fileSrc, around: line) {
+            let range = Self.boundedRangeAround(target: line, within: braceRange, maxLines: maxLines)
+            return Self.makeSourceBlock(
+                file: file,
+                fileSrc: fileSrc,
+                startLine: range.lowerBound,
+                endLine: range.upperBound,
+                highlightLine: line
+            )
+        }
+
+        // 2. Fallback to innermost enclosing symbol in the file if one contains this line
+        if let enclosingSym = innermostSymbol(in: file, containing: line) {
+            let clampedStart = max(1, min(enclosingSym.startLine, fileSrc.count))
+            let clampedEnd = max(clampedStart, min(enclosingSym.endLine, fileSrc.count))
+            let range = Self.boundedRangeAround(target: line, within: clampedStart...clampedEnd, maxLines: maxLines)
+            return Self.makeSourceBlock(
+                file: file,
+                fileSrc: fileSrc,
+                startLine: range.lowerBound,
+                endLine: range.upperBound,
+                highlightLine: line
+            )
+        }
+
+        // 3. Top-level non-block statement: gather a few contiguous contextual lines without crossing
+        // blank lines, other symbols, or unrelated block boundaries (e.g. adjacent tests).
+        let targetIsImport = Self.isImportLine(fileSrc[line - 1])
+        let symbolsInFile = fileSymbols[file] ?? []
+
+        func isBlockedContextLine(_ candidateLine: Int) -> Bool {
+            let raw = fileSrc[candidateLine - 1]
+            if raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return true
+            }
+            if targetIsImport {
+                return !Self.isImportLine(raw)
+            }
+            if Self.isImportLine(raw) {
+                return true
+            }
+            if symbolsInFile.contains(where: { candidateLine >= $0.startLine && candidateLine <= $0.endLine }) {
+                return true
+            }
+            let stats = Self.lineBraceStats(raw)
+            // Stop before lines that open or close another brace block (e.g. `test("...", () => {` or `});`).
+            if stats.net != 0 || stats.minDepth < 0 {
+                return true
+            }
+            return false
+        }
+
+        var startLine = line
+        let minStart = max(1, line - Self.topLevelContextRadius)
+        while startLine > minStart {
+            let prev = startLine - 1
+            if isBlockedContextLine(prev) { break }
+            startLine = prev
+        }
+
+        var endLine = line
+        let maxEnd = min(fileSrc.count, line + Self.topLevelContextRadius)
+        while endLine < maxEnd {
+            let next = endLine + 1
+            if isBlockedContextLine(next) { break }
+            endLine = next
+        }
+
+        return Self.makeSourceBlock(
+            file: file,
+            fileSrc: fileSrc,
+            startLine: startLine,
+            endLine: endLine,
+            highlightLine: line
+        )
+    }
+
+    private func innermostSymbol(in file: String, containing line: Int) -> AtlasSymbol? {
+        guard let syms = fileSymbols[file] else { return nil }
+        var best: AtlasSymbol?
+        var bestSpan = Int.max
+        for sym in syms where line >= sym.startLine && line <= sym.endLine {
+            let span = sym.endLine - sym.startLine
+            if span < bestSpan {
+                bestSpan = span
+                best = sym
+            }
+        }
+        return best
+    }
+
+    private static func makeSourceBlock(
+        file: String,
+        fileSrc: [String],
+        startLine: Int,
+        endLine: Int,
+        highlightLine: Int
+    ) -> AtlasSourceBlock? {
+        guard !file.isEmpty, !fileSrc.isEmpty else { return nil }
+        let s = max(1, min(startLine, fileSrc.count))
+        let e = max(s, min(endLine, fileSrc.count))
+        let h = max(s, min(highlightLine, e))
+        let slice = Array(fileSrc[(s - 1)...(e - 1)])
+        guard !slice.isEmpty else { return nil }
+        return AtlasSourceBlock(file: file, firstLine: s, lines: slice, highlightLine: h)
+    }
+
+    private static func boundedDeclarationRange(
+        start: Int,
+        end: Int,
+        highlight: Int,
+        maxLines: Int
+    ) -> ClosedRange<Int> {
+        guard end - start + 1 > maxLines else { return start...end }
+        if highlight <= start + maxLines - 1 {
+            return start...(start + maxLines - 1)
+        }
+        return boundedRangeAround(target: highlight, within: start...end, maxLines: maxLines)
+    }
+
+    private static func boundedRangeAround(
+        target: Int,
+        within bounds: ClosedRange<Int>,
+        maxLines: Int
+    ) -> ClosedRange<Int> {
+        let total = bounds.upperBound - bounds.lowerBound + 1
+        guard total > maxLines else { return bounds }
+        let before = (maxLines - 1) / 2
+        var winStart = max(bounds.lowerBound, target - before)
+        let winEnd = min(bounds.upperBound, winStart + maxLines - 1)
+        winStart = max(bounds.lowerBound, winEnd - maxLines + 1)
+        return winStart...winEnd
+    }
+
+    private struct BraceStats {
+        let net: Int
+        let minDepth: Int
+        var trailingOpens: Int { net - minDepth }
+    }
+
+    private static func lineBraceStats(_ line: String) -> BraceStats {
+        let bytes = Array(line.utf8)
+        let count = bytes.count
+        var i = 0
+        var depth = 0
+        var minDepth = 0
+
+        while i < count {
+            let b = bytes[i]
+            // Line comment //
+            if b == 47 && i + 1 < count && bytes[i + 1] == 47 {
+                break
+            }
+            // Inline block comment /* ... */
+            if b == 47 && i + 1 < count && bytes[i + 1] == 42 {
+                i += 2
+                while i + 1 < count && !(bytes[i] == 42 && bytes[i + 1] == 47) {
+                    i += 1
+                }
+                i = min(count, i + 2)
+                continue
+            }
+            // Quoted string literal
+            if b == 34 || b == 39 || b == 96 {
+                let quote = b
+                i += 1
+                while i < count {
+                    if bytes[i] == 92 { // backslash escape
+                        i += 2
+                        continue
+                    }
+                    if bytes[i] == quote {
+                        i += 1
+                        break
+                    }
+                    i += 1
+                }
+                continue
+            }
+            if b == 123 { // '{'
+                depth += 1
+            } else if b == 125 { // '}'
+                depth -= 1
+                if depth < minDepth { minDepth = depth }
+            }
+            i += 1
+        }
+        return BraceStats(net: depth, minDepth: minDepth)
+    }
+
+    private static func enclosingBraceRange(in lines: [String], around targetLine: Int) -> ClosedRange<Int>? {
+        let targetStats = lineBraceStats(lines[targetLine - 1])
+        var scopeStart: Int?
+        var initialDepth = 0
+
+        if targetStats.trailingOpens > 0 {
+            scopeStart = targetLine
+            initialDepth = targetStats.trailingOpens
+        } else {
+            var balance = 0
+            let minLine = max(1, targetLine - maxBlockScanLines)
+            var i = targetLine - 1
+            while i >= minLine {
+                let s = lineBraceStats(lines[i - 1])
+                if s.trailingOpens > balance {
+                    scopeStart = i
+                    initialDepth = s.trailingOpens
+                    break
+                }
+                balance -= s.net
+                i -= 1
+            }
+        }
+
+        guard let start = scopeStart else { return nil }
+
+        var depth = initialDepth
+        let maxLine = min(lines.count, start + maxBlockScanLines)
+        var scopeEnd: Int?
+        if start < maxLine {
+            for j in (start + 1)...maxLine {
+                let s = lineBraceStats(lines[j - 1])
+                if depth + s.minDepth <= 0 {
+                    scopeEnd = j
+                    break
+                }
+                depth += s.net
+            }
+        }
+
+        let end = scopeEnd ?? min(lines.count, max(targetLine, start + maxReferenceBlockLines - 1))
+        guard start <= targetLine && targetLine <= end else { return nil }
+        return start...end
+    }
+
+    private static func isImportLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.hasPrefix("import ") || trimmed.hasPrefix("import{") || trimmed.hasPrefix("import*")
+    }
+
+    private static func nodeSize(for block: AtlasSourceBlock?, isFocus: Bool) -> CGSize {
+        guard let block, !block.lines.isEmpty else {
+            return isFocus ? CGSize(width: 320, height: 84) : CGSize(width: 240, height: 64)
+        }
+
+        let minWidth: CGFloat = isFocus ? 360 : 320
+        let maxWidth: CGFloat = isFocus ? 680 : 600
+        let headerHeight: CGFloat = isFocus ? 58 : 50
+        let codeVerticalPadding: CGFloat = CodeLayoutMetrics.filePadding * 2 + 4
+
+        let maxLineCols = block.lines.reduce(0) { longest, line in
+            max(longest, CodeLayoutMetrics.visualLength(of: line, cap: CodeLayoutMetrics.maxVisualCols))
+        }
+        let lineNumDigits = max(2, String(block.lastLine).count)
+        let gutterWidth = CGFloat(lineNumDigits + 1) * CodeLayoutMetrics.charWidth + 12
+        let contentWidth = CodeLayoutMetrics.codeLeftInset
+            + gutterWidth
+            + CGFloat(maxLineCols) * CodeLayoutMetrics.charWidth
+            + CodeLayoutMetrics.filePadding * 2
+
+        let width = min(maxWidth, max(minWidth, contentWidth.rounded(.up)))
+        let codeHeight = CGFloat(block.lines.count) * CodeLayoutMetrics.lineHeight
+        let height = (headerHeight + codeHeight + codeVerticalPadding).rounded(.up)
+        return CGSize(width: width, height: height)
+    }
+
+    private static func layoutSideColumns(
+        sizes: [CGSize],
+        side: ColumnSide,
+        focusFrame: CGRect,
+        colGap: CGFloat,
+        subColGap: CGFloat,
+        rowGap: CGFloat,
+        maxSingleColCount: Int = 4,
+        maxSingleColHeight: CGFloat = 900,
+        maxPerColumn: Int = 12
+    ) -> [CGRect] {
+        guard !sizes.isEmpty else { return [] }
+
+        func stackHeight(_ range: Range<Int>) -> CGFloat {
+            guard !range.isEmpty else { return 0 }
+            var total: CGFloat = 0
+            for i in range { total += sizes[i].height }
+            total += CGFloat(range.count - 1) * rowGap
+            return total
+        }
+
+        let totalH = stackHeight(0..<sizes.count)
+        let colCount: Int
+        if sizes.count <= 1 || (sizes.count <= maxSingleColCount && totalH <= maxSingleColHeight) {
+            colCount = 1
+        } else if sizes.count <= maxPerColumn {
+            colCount = 2
+        } else {
+            colCount = max(2, (sizes.count + maxPerColumn - 1) / maxPerColumn)
+        }
+
+        var slices: [Range<Int>] = []
+        slices.reserveCapacity(colCount)
+        if colCount == 1 {
+            slices.append(0..<sizes.count)
+        } else if colCount == 2 {
+            // Balance the two columns by height while preserving top-to-bottom rank order.
+            var bestSplit = (sizes.count + 1) / 2
+            var bestMaxH = CGFloat.greatestFiniteMagnitude
+            for split in 1..<sizes.count {
+                let h = max(stackHeight(0..<split), stackHeight(split..<sizes.count))
+                if h < bestMaxH - 0.5 {
+                    bestMaxH = h
+                    bestSplit = split
+                }
+            }
+            slices.append(0..<bestSplit)
+            slices.append(bestSplit..<sizes.count)
+        } else {
+            let rowsPerCol = (sizes.count + colCount - 1) / colCount
+            var start = 0
+            while start < sizes.count {
+                let end = min(sizes.count, start + rowsPerCol)
+                slices.append(start..<end)
+                start = end
+            }
+        }
+
+        var frames = [CGRect](repeating: .zero, count: sizes.count)
+        var cursorX: CGFloat = (side == .left)
+            ? (focusFrame.minX - colGap)
+            : (focusFrame.maxX + colGap)
+
+        for slice in slices {
+            let colMaxW = sizes[slice].map(\.width).max() ?? 0
+            let colH = stackHeight(slice)
+            var topY = colH * 0.5
+            for i in slice {
+                let sz = sizes[i]
+                let x = (side == .left) ? (cursorX - sz.width) : cursorX
+                frames[i] = CGRect(x: x, y: topY - sz.height, width: sz.width, height: sz.height)
+                topY -= sz.height + rowGap
+            }
+            cursorX = (side == .left)
+                ? (cursorX - colMaxW - subColGap)
+                : (cursorX + colMaxW + subColGap)
+        }
+
+        return frames
     }
 
     private func sortMeta(_ lhs: String, _ rhs: String) -> Bool {

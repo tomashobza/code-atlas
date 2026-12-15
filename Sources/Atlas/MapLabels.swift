@@ -84,6 +84,7 @@ final class MapLabelsOverlay {
     private struct FileEntry {
         let index: Int
         let path: String
+        let layer: FileLayer
         let displayName: String
         let breadcrumbPath: String
         let frame: CGRect
@@ -154,6 +155,9 @@ final class MapLabelsOverlay {
     private static let filePadLeft: CGFloat = 11
     private static let filePadRight: CGFloat = 8
     private static let filePadY: CGFloat = 3.5
+    private static let fileBadgePadX: CGFloat = 4.5
+    private static let fileBadgeGap: CGFloat = 5.5
+    private static let fileBadgeHeight: CGFloat = 13.5
 
     private static let symChipSize: CGFloat = 14
     private static let symPadLeft: CGFloat = 5
@@ -220,6 +224,16 @@ final class MapLabelsOverlay {
     var cachedLabelCount: Int { labelCache.count }
     var cachedLabelBytes: Int { totalCacheBytes }
 
+    func fileHeaderBadge(forPath path: String) -> String? {
+        files.first(where: { $0.path == path })?.layer.badgeText
+    }
+
+    func fileHeaderSize(forPath path: String) -> CGSize? {
+        files.first(where: { $0.path == path }).map {
+            Self.estimateFileHeaderSize(text: $0.displayName, badgeText: $0.layer.badgeText)
+        }
+    }
+
     // MARK: - Init
 
     init(parentNode: SCNNode, dirs: [DirInput], files: [FileInput]) {
@@ -253,8 +267,8 @@ final class MapLabelsOverlay {
         }
 
         self.files = files.map { f in
-            let isTest = Self.isTestPath(f.path)
-            let fileWeight = isTest ? 0.78 : 1.0
+            let layer = FileLayer.classify(f.path)
+            let fileWeight: Double = layer == .source ? 1.0 : 0.78
             let filePriority = (Double(f.symbols.count) * 14.0 + Double(f.callCount) * 6.0 + sqrt(Double(max(1, f.lineCount))) * 4.0) * fileWeight
 
             // Rank symbols and deduplicate same-line declarations so only the most meaningful symbol per line competes
@@ -313,11 +327,12 @@ final class MapLabelsOverlay {
             return FileEntry(
                 index: f.index,
                 path: f.path,
+                layer: layer,
                 displayName: Self.truncateTail(f.fileName, maxChars: 26),
                 breadcrumbPath: Self.formatBreadcrumbPath(f.path, maxChars: 48),
                 frame: f.frame,
                 accentColor: f.accentColor,
-                textColor: Self.blend(Self.fileBaseColor, with: f.accentColor, fraction: 0.14),
+                textColor: Self.blend(Self.fileBaseColor, with: f.accentColor, fraction: layer == .source ? 0.14 : 0.24),
                 priority: filePriority,
                 symbols: dedupedSymbols
             )
@@ -484,7 +499,12 @@ final class MapLabelsOverlay {
             guard alphaIn > 0.04 else { return }
 
             let key = LabelKey.sticky(focus.fileIdx, focus.symbol?.index)
-            let sizePts = measureStickySize(key: key, path: file.breadcrumbPath, symbol: focus.symbol?.breadcrumbName)
+            let sizePts = measureStickySize(
+                key: key,
+                path: file.breadcrumbPath,
+                badgeText: file.layer.badgeText,
+                symbol: focus.symbol?.breadcrumbName
+            )
 
             let fileLeftX = worldToScreen(CGPoint(x: file.frame.minX, y: center.y)).x
             let fileRightX = worldToScreen(CGPoint(x: file.frame.maxX, y: center.y)).x
@@ -530,6 +550,7 @@ final class MapLabelsOverlay {
             ) {
                 Self.makeStickyBreadcrumbLabel(
                     path: file.breadcrumbPath,
+                    badgeText: file.layer.badgeText,
                     accentColor: file.accentColor,
                     symbol: focus.symbol?.breadcrumbName,
                     symbolColor: focus.symbol?.textColor,
@@ -639,7 +660,7 @@ final class MapLabelsOverlay {
                 let alpha = alphaIn * fileFadeOut
                 guard alpha > 0.04 else { continue }
 
-                let sizePts = Self.estimateFileHeaderSize(text: file.displayName)
+                let sizePts = Self.estimateFileHeaderSize(text: file.displayName, badgeText: file.layer.badgeText)
                 // Anchor top-flush with the file sheet's top edge so it stays clear of the folder header above
                 let centerWorld = CGPoint(
                     x: file.frame.minX + (sizePts.width * 0.5) / safeScale,
@@ -668,6 +689,7 @@ final class MapLabelsOverlay {
                 ) {
                     Self.makeFileHeaderLabel(
                         text: file.displayName,
+                        badgeText: file.layer.badgeText,
                         textColor: file.textColor,
                         accentColor: file.accentColor,
                         sizePts: sizePts
@@ -893,10 +915,13 @@ final class MapLabelsOverlay {
         return size
     }
 
-    private func measureStickySize(key: LabelKey, path: String, symbol: String?) -> CGSize {
+    private func measureStickySize(key: LabelKey, path: String, badgeText: String?, symbol: String?) -> CGSize {
         if let cached = stickySizeCache[key] { return cached }
         let pathSize = (path as NSString).size(withAttributes: [.font: Self.stickyPathFont])
         var totalW = pathSize.width
+        if let badgeText {
+            totalW += Self.measureLayerBadgeWidth(badgeText) + Self.fileBadgeGap
+        }
         var maxH = pathSize.height
         if let symbol {
             let sepSize = (" › " as NSString).size(withAttributes: [.font: Self.stickyPathFont])
@@ -912,8 +937,13 @@ final class MapLabelsOverlay {
         return size
     }
 
-    private static func estimateFileHeaderSize(text: String) -> CGSize {
-        let w = ceil(CGFloat(max(1, text.count)) * fileCharWidth) + filePadLeft + filePadRight
+    private static func measureLayerBadgeWidth(_ badge: String) -> CGFloat {
+        ceil((badge as NSString).size(withAttributes: [.font: kindChipFont]).width) + fileBadgePadX * 2
+    }
+
+    private static func estimateFileHeaderSize(text: String, badgeText: String? = nil) -> CGSize {
+        let badgeExtra = badgeText.map { measureLayerBadgeWidth($0) + fileBadgeGap } ?? 0
+        let w = ceil(CGFloat(max(1, text.count)) * fileCharWidth) + badgeExtra + filePadLeft + filePadRight
         let h = ceil(11.5 * 1.32) + filePadY * 2
         return CGSize(width: w, height: h)
     }
@@ -1001,8 +1031,45 @@ final class MapLabelsOverlay {
         return makePlaneLabel(image: image, sizePts: sizePts)
     }
 
+    private static func drawLayerBadge(
+        _ badge: String,
+        x: CGFloat,
+        containerHeight: CGFloat,
+        accentColor: NSColor,
+        in ctx: CGContext
+    ) -> CGFloat {
+        let badgeW = measureLayerBadgeWidth(badge)
+        let badgeY = (containerHeight - fileBadgeHeight) * 0.5
+        let badgeRect = CGRect(x: x, y: badgeY, width: badgeW, height: fileBadgeHeight)
+        let badgePath = CGPath(roundedRect: badgeRect, cornerWidth: 3.0, cornerHeight: 3.0, transform: nil)
+        ctx.setFillColor(accentColor.withAlphaComponent(0.26).cgColor)
+        ctx.addPath(badgePath)
+        ctx.fillPath()
+
+        ctx.setStrokeColor(accentColor.withAlphaComponent(0.55).cgColor)
+        ctx.setLineWidth(0.75)
+        ctx.addPath(badgePath)
+        ctx.strokePath()
+
+        let badgeAttrs: [NSAttributedString.Key: Any] = [
+            .font: kindChipFont,
+            .foregroundColor: liftColorForDarkMap(accentColor, towardWhite: 0.45),
+        ]
+        let nsBadge = badge as NSString
+        let badgeMeasured = nsBadge.size(withAttributes: badgeAttrs)
+        nsBadge.draw(
+            at: NSPoint(
+                x: badgeRect.midX - badgeMeasured.width * 0.5,
+                y: badgeRect.midY - badgeMeasured.height * 0.5
+            ),
+            withAttributes: badgeAttrs
+        )
+        return badgeW
+    }
+
     private static func makeFileHeaderLabel(
         text: String,
+        badgeText: String?,
         textColor: NSColor,
         accentColor: NSColor,
         sizePts: CGSize
@@ -1010,16 +1077,17 @@ final class MapLabelsOverlay {
         let image = renderBitmap(sizePts: sizePts) { ctx in
             let rect = CGRect(origin: .zero, size: sizePts).insetBy(dx: 0.75, dy: 0.75)
             let path = CGPath(roundedRect: rect, cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)
+            let bgFill = badgeText == nil ? fileHeaderFill : blend(fileHeaderFill, with: accentColor, fraction: 0.14)
 
             ctx.saveGState()
-            ctx.setFillColor(fileHeaderFill.cgColor)
+            ctx.setFillColor(bgFill.cgColor)
             ctx.addPath(path)
             ctx.fillPath()
 
             ctx.saveGState()
             ctx.addPath(path)
             ctx.clip()
-            // Left extension accent bar
+            // Left extension/layer accent bar
             ctx.setFillColor(accentColor.cgColor)
             ctx.fill(CGRect(x: rect.minX, y: rect.minY, width: 4.0, height: rect.height))
             // Subtle top sheet-edge highlight
@@ -1027,17 +1095,23 @@ final class MapLabelsOverlay {
             ctx.fill(CGRect(x: rect.minX + 4.0, y: rect.minY, width: max(0, rect.width - 4.0), height: 1.0))
             ctx.restoreGState()
 
-            ctx.setStrokeColor(accentColor.withAlphaComponent(0.42).cgColor)
+            ctx.setStrokeColor(accentColor.withAlphaComponent(badgeText == nil ? 0.42 : 0.62).cgColor)
             ctx.setLineWidth(0.9)
             ctx.addPath(path)
             ctx.strokePath()
             ctx.restoreGState()
 
+            var textX = filePadLeft
+            if let badgeText {
+                let badgeW = drawLayerBadge(badgeText, x: textX, containerHeight: sizePts.height, accentColor: accentColor, in: ctx)
+                textX += badgeW + fileBadgeGap
+            }
+
             let nsText = text as NSString
             let attrs: [NSAttributedString.Key: Any] = [.font: fileFont, .foregroundColor: textColor]
             let measured = nsText.size(withAttributes: attrs)
             let drawY = max(0, (sizePts.height - measured.height) * 0.5)
-            nsText.draw(at: NSPoint(x: filePadLeft, y: drawY), withAttributes: attrs)
+            nsText.draw(at: NSPoint(x: textX, y: drawY), withAttributes: attrs)
         }
         return makePlaneLabel(image: image, sizePts: sizePts)
     }
@@ -1099,6 +1173,7 @@ final class MapLabelsOverlay {
 
     private static func makeStickyBreadcrumbLabel(
         path: String,
+        badgeText: String?,
         accentColor: NSColor,
         symbol: String?,
         symbolColor: NSColor?,
@@ -1122,10 +1197,16 @@ final class MapLabelsOverlay {
             ctx.fill(CGRect(x: pillRect.minX, y: pillRect.minY, width: 3.5, height: pillRect.height))
             ctx.restoreGState()
 
-            ctx.setStrokeColor(stickyBorder.cgColor)
+            ctx.setStrokeColor((badgeText == nil ? stickyBorder : accentColor.withAlphaComponent(0.58)).cgColor)
             ctx.setLineWidth(1.0)
             ctx.addPath(cgPath)
             ctx.strokePath()
+
+            var cursorX = stickyPadLeft
+            if let badgeText {
+                let badgeW = drawLayerBadge(badgeText, x: cursorX, containerHeight: sizePts.height, accentColor: accentColor, in: ctx)
+                cursorX += badgeW + fileBadgeGap
+            }
 
             let pathAttrs: [NSAttributedString.Key: Any] = [
                 .font: stickyPathFont,
@@ -1133,7 +1214,6 @@ final class MapLabelsOverlay {
             ]
             let nsPath = path as NSString
             let pathMeasured = nsPath.size(withAttributes: pathAttrs)
-            var cursorX = stickyPadLeft
             let pathY = max(0, (sizePts.height - pathMeasured.height) * 0.5)
             nsPath.draw(at: NSPoint(x: cursorX, y: pathY), withAttributes: pathAttrs)
             cursorX += pathMeasured.width
@@ -1251,25 +1331,23 @@ final class MapLabelsOverlay {
     }
 
     private static func isSecondaryDirectory(_ name: String) -> Bool {
+        if FileLayer.classify("\(name)/_") != .source {
+            return true
+        }
         let lower = name.lowercased()
-        return lower.hasSuffix("/tests") || lower.contains("/tests/")
-            || lower.hasSuffix("/test") || lower.contains("/test/")
-            || lower.contains("/__tests__")
-            || lower.hasSuffix("/migrations") || lower.contains("/migrations/")
+        return lower.hasSuffix("/migrations") || lower.contains("/migrations/")
             || lower.hasSuffix("/examples") || lower.contains("/examples/")
-            || lower.contains("/fixtures") || lower.contains("/mocks")
     }
 
     private static func directoryStructuralWeight(_ name: String) -> Double {
-        let lower = name.lowercased()
-        if lower.hasSuffix("/tests") || lower.contains("/tests/")
-            || lower.hasSuffix("/test") || lower.contains("/test/")
-            || lower.contains("/__tests__") {
-            return 0.48
+        switch FileLayer.classify("\(name)/_") {
+        case .tests: return 0.48
+        case .fixtures, .stories: return 0.52
+        case .source: break
         }
+        let lower = name.lowercased()
         if lower.hasSuffix("/migrations") || lower.contains("/migrations/")
-            || lower.hasSuffix("/examples") || lower.contains("/examples/")
-            || lower.contains("/fixtures") || lower.contains("/mocks") {
+            || lower.hasSuffix("/examples") || lower.contains("/examples/") {
             return 0.52
         }
         if lower.hasSuffix("/src") {
@@ -1279,11 +1357,6 @@ final class MapLabelsOverlay {
             return 1.15
         }
         return 1.0
-    }
-
-    private static func isTestPath(_ path: String) -> Bool {
-        let lower = path.lowercased()
-        return lower.contains(".test.") || lower.contains(".spec.") || lower.contains("/tests/") || lower.contains("/__tests__/")
     }
 
     private static func isTypeKind(_ kind: String) -> Bool {

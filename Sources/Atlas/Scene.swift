@@ -18,6 +18,8 @@ final class AtlasScene {
     private let stripMaterial: SCNMaterial
     private let callMaterial: SCNMaterial
     private let glyphMaterial: SCNMaterial
+    private let graphStripMaterial: SCNMaterial
+    private let graphGlyphMaterial: SCNMaterial
     private let graphEdgesNode: SCNNode
     private let graphFallbackNode: SCNNode
 
@@ -177,6 +179,8 @@ final class AtlasScene {
         self.stripMaterial = persistent.stripMaterial
         self.callMaterial = persistent.callMaterial
         self.glyphMaterial = GlyphAtlas.shared.makeMaterial()
+        self.graphStripMaterial = ContextualSourceSheetRenderer.makeSolidMaterial()
+        self.graphGlyphMaterial = GlyphAtlas.shared.makeMaterial()
 
         self.symbolGraph = SymbolGraphIndex(index: index)
     }
@@ -457,10 +461,11 @@ final class AtlasScene {
                     guard let fIdx = fileIndexByPath[path] else { return nil }
                     let file = files[fIdx]
                     let symSummary = file.symbols.count == 1 ? "1 symbol" : "\(file.symbols.count) symbols"
+                    let kindLabel = file.layer.badgeText.map { "\($0) · file" } ?? "file"
                     return AtlasHoverInfo(
                         target: hit,
                         name: file.fileName,
-                        kind: "file",
+                        kind: kindLabel,
                         location: "\(file.path) · \(file.lines.count) lines · \(symSummary)",
                         hint: "Click to zoom to file",
                         accentColor: file.accentColor,
@@ -681,14 +686,46 @@ final class AtlasScene {
             return
         }
 
+        let (stripAlpha, glyphAlpha) = ContextualSourceSheetRenderer.lodAlphas(for: scale)
+        graphStripMaterial.transparency = stripAlpha
+        graphGlyphMaterial.transparency = glyphAlpha
+
         var nextActive = Set<CacheKey>()
         var fallbackQuads: [(CGRect, NSColor)] = []
         let drawTextured = 220 * scale >= 38
-        var texturedCount = 0
+        var renderedCount = 0
 
         for nodeData in graph.nodes where nodeData.frame.intersects(visibleRect) {
-            if drawTextured && texturedCount < Self.maxVisibleGraphNodes {
-                texturedCount += 1
+            if let sourceBlock = nodeData.sourceBlock, !sourceBlock.lines.isEmpty {
+                // note: source blocks always render as real code sheets (strips + glyphs + header), never one-line cards
+                if renderedCount < Self.maxVisibleGraphNodes {
+                    renderedCount += 1
+                    let key = CacheKey.graphSourceSheet(
+                        nodeData.id,
+                        nodeData.role,
+                        Int(nodeData.frame.width.rounded()),
+                        Int(nodeData.frame.height.rounded()),
+                        sourceBlock.firstLine,
+                        sourceBlock.highlightLine
+                    )
+                    if let scnNode = cachedGlyphNode(for: key, create: {
+                        ContextualSourceSheetRenderer.makeSheetNode(
+                            frame: nodeData.frame,
+                            role: nodeData.role,
+                            source: sourceBlock,
+                            badgeText: nodeData.badgeText,
+                            subtitle: nodeData.subtitle,
+                            stripMaterial: self.graphStripMaterial,
+                            glyphMaterial: self.graphGlyphMaterial
+                        )
+                    }) {
+                        nextActive.insert(key)
+                        scnNode.position = SCNVector3(Double(nodeData.frame.minX), Double(nodeData.frame.minY), 0.0)
+                        if scnNode.parent == nil { graphRoot.addChildNode(scnNode) }
+                    }
+                }
+            } else if drawTextured && renderedCount < Self.maxVisibleGraphNodes {
+                renderedCount += 1
                 let key = CacheKey.graphNode(nodeData.id, nodeData.role)
                 nextActive.insert(key)
                 let scnNode = cachedNode(for: key) {
@@ -802,6 +839,7 @@ private extension AtlasScene {
     enum CacheKey: Hashable {
         case atlasGlyphChunk(Int, Int)
         case graphNode(String, SymbolGraphNode.Role)
+        case graphSourceSheet(String, SymbolGraphNode.Role, Int, Int, Int, Int)
     }
 
     struct CallSpan {
@@ -851,6 +889,7 @@ private extension AtlasScene {
         let path: String
         let fileName: String
         let directory: String
+        let layer: FileLayer
         let lines: [String]
         let symbols: [SymbolLayout]
         let callsByLine: [Int: [CallSpan]]
@@ -1210,17 +1249,19 @@ private extension AtlasScene {
 
                 let fileIdx = finalFiles.count
                 let fileName = (atlasFile.path as NSString).lastPathComponent
+                let layer = FileLayer.classify(atlasFile.path)
                 let fileLayout = FileLayout(
                     path: atlasFile.path,
                     fileName: fileName.isEmpty ? atlasFile.path : fileName,
                     directory: dir.name,
+                    layer: layer,
                     lines: atlasFile.lines,
                     symbols: symbolLayouts,
                     callsByLine: callsMap,
                     declsByLine: declsMap,
                     refsByLine: refsMap,
                     frame: worldRect,
-                    accentColor: Theme.fileExtensionColor(atlasFile.path)
+                    accentColor: Theme.fileAccentColor(atlasFile.path, layer: layer)
                 )
                 finalFiles.append(fileLayout)
                 fileIndexByPath[atlasFile.path] = fileIdx
@@ -1423,6 +1464,19 @@ private enum Theme {
             return NSColor(srgbRed: 0.94, green: 0.55, blue: 0.25, alpha: 1.0)
         default:
             return NSColor(srgbRed: 0.58, green: 0.65, blue: 0.74, alpha: 1.0)
+        }
+    }
+
+    static let testFileAccent = NSColor(srgbRed: 0.68, green: 0.44, blue: 0.98, alpha: 1.0)
+    static let fixtureFileAccent = NSColor(srgbRed: 0.88, green: 0.66, blue: 0.30, alpha: 1.0)
+    static let storyFileAccent = NSColor(srgbRed: 0.94, green: 0.42, blue: 0.68, alpha: 1.0)
+
+    static func fileAccentColor(_ path: String, layer: FileLayer) -> NSColor {
+        switch layer {
+        case .source: return fileExtensionColor(path)
+        case .tests: return testFileAccent
+        case .fixtures: return fixtureFileAccent
+        case .stories: return storyFileAccent
         }
     }
 

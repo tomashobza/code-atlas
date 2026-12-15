@@ -15,7 +15,7 @@ struct NeighborhoodTransitionItem {
     let endRect: CGRect
     let isFromViewport: Bool
     let sourceCropImage: CGImage?
-    let graphCardImage: CGImage?
+    let graphBlockImage: CGImage?
 }
 
 struct NeighborhoodTransitionPlan {
@@ -104,6 +104,14 @@ enum NeighborhoodTransitionPlanner {
     }
 
     static func cropSnapshot(_ snapshot: CGImage, viewRect: CGRect, viewport: CGSize) -> CGImage? {
+        cropSnapshotWithRect(snapshot, viewRect: viewRect, viewport: viewport)?.image
+    }
+
+    static func cropSnapshotWithRect(
+        _ snapshot: CGImage,
+        viewRect: CGRect,
+        viewport: CGSize
+    ) -> (image: CGImage, viewRect: CGRect)? {
         guard viewport.width > 0, viewport.height > 0 else { return nil }
         let viewBounds = CGRect(origin: .zero, size: viewport)
         let clipped = viewRect.intersection(viewBounds)
@@ -115,14 +123,17 @@ enum NeighborhoodTransitionPlanner {
         let scaleY = imgH / viewport.height
 
         // note: AppKit view coordinates have bottom-left origin; CGImage.cropping uses top-left origin
-        let px = floor(clipped.minX * scaleX)
-        let py = floor((viewport.height - clipped.maxY) * scaleY)
-        let pw = ceil(clipped.width * scaleX)
-        let ph = ceil(clipped.height * scaleY)
-        let pixelRect = CGRect(x: px, y: py, width: pw, height: ph)
+        let px0 = (clipped.minX * scaleX).rounded()
+        let px1 = (clipped.maxX * scaleX).rounded()
+        let py0 = ((viewport.height - clipped.maxY) * scaleY).rounded()
+        let py1 = ((viewport.height - clipped.minY) * scaleY).rounded()
+        let pixelRect = CGRect(x: px0, y: py0, width: max(0, px1 - px0), height: max(0, py1 - py0))
             .intersection(CGRect(x: 0, y: 0, width: imgW, height: imgH))
-        guard !pixelRect.isNull, pixelRect.width >= 2, pixelRect.height >= 2 else { return nil }
-        return snapshot.cropping(to: pixelRect)
+        guard !pixelRect.isNull, pixelRect.width >= 2, pixelRect.height >= 2,
+              let cropped = snapshot.cropping(to: pixelRect) else {
+            return nil
+        }
+        return (cropped, clipped)
     }
 
     static func makePlan(
@@ -135,6 +146,7 @@ enum NeighborhoodTransitionPlanner {
         viewport: CGSize,
         backgroundColor: NSColor,
         backdropImage: CGImage?,
+        destinationSnapshot: CGImage? = nil,
         reduceMotion: Bool,
         atlasPosition: (String) -> CGPoint?
     ) -> NeighborhoodTransitionPlan {
@@ -144,6 +156,21 @@ enum NeighborhoodTransitionPlanner {
                 viewport: viewport,
                 reduceMotion: true,
                 duration: reducedMotionDuration,
+                backgroundColor: backgroundColor,
+                backdropImage: backdropImage,
+                items: [],
+                edges: []
+            )
+        }
+
+        // note: crop actual rendered GPU source blocks from the live scene snapshot;
+        // if unavailable, fall back to a clean crossfade to the live scene underneath
+        guard let graphSnapshot = (direction == .atlasToGraph) ? destinationSnapshot : backdropImage else {
+            return NeighborhoodTransitionPlan(
+                direction: direction,
+                viewport: viewport,
+                reduceMotion: false,
+                duration: direction == .atlasToGraph ? forwardDuration : reverseDuration,
                 backgroundColor: backgroundColor,
                 backdropImage: backdropImage,
                 items: [],
@@ -200,7 +227,11 @@ enum NeighborhoodTransitionPlanner {
         var itemIndexByNodeIndex: [Int: Int] = [:]
 
         for cand in selected {
-            let gRect = cand.graphRect
+            guard let croppedGraph = cropSnapshotWithRect(graphSnapshot, viewRect: cand.graphRect, viewport: viewport) else {
+                continue
+            }
+            let gRect = croppedGraph.viewRect
+            let blockImage = croppedGraph.image
             let atlasRect: CGRect
             let cropImage: CGImage?
 
@@ -238,7 +269,6 @@ enum NeighborhoodTransitionPlanner {
                 cropImage = nil
             }
 
-            let cardImage = SymbolGraphRenderer.renderNodeImage(node: cand.node)
             let startRect = direction == .atlasToGraph ? atlasRect : gRect
             let endRect = direction == .atlasToGraph ? gRect : atlasRect
 
@@ -249,7 +279,7 @@ enum NeighborhoodTransitionPlanner {
                 endRect: endRect,
                 isFromViewport: cand.inViewport,
                 sourceCropImage: cropImage,
-                graphCardImage: cardImage
+                graphBlockImage: blockImage
             ))
         }
 
@@ -276,11 +306,11 @@ enum NeighborhoodTransitionPlanner {
 }
 
 final class NeighborhoodTransitionOverlay: NSView {
-    private struct CardLayerGroup {
+    private struct BlockLayerGroup {
         let item: NeighborhoodTransitionItem
         let container: CALayer
         let sourceLayer: CALayer?
-        let cardLayer: CALayer
+        let blockLayer: CALayer
     }
 
     private let coverLayer = CALayer()
@@ -288,10 +318,10 @@ final class NeighborhoodTransitionOverlay: NSView {
     private let arrowsLayer = CAShapeLayer()
     private let arrowHeadLayer = CAShapeLayer()
     private let focusHaloLayer = CAShapeLayer()
-    private let cardsRootLayer = CALayer()
+    private let blocksRootLayer = CALayer()
 
     private var plan: NeighborhoodTransitionPlan?
-    private var cardGroups: [CardLayerGroup] = []
+    private var blockGroups: [BlockLayerGroup] = []
     private var timer: Timer?
     private var startTime: CFTimeInterval = 0
     private var currentProgress: CGFloat = 0
@@ -299,7 +329,7 @@ final class NeighborhoodTransitionOverlay: NSView {
 
     var isActive: Bool { plan != nil }
     var currentDirection: NeighborhoodTransitionDirection? { plan?.direction }
-    var itemCount: Int { cardGroups.count }
+    var itemCount: Int { blockGroups.count }
     var progress: CGFloat { currentProgress }
 
     override init(frame frameRect: NSRect) {
@@ -323,17 +353,17 @@ final class NeighborhoodTransitionOverlay: NSView {
             arrowHeadLayer.fillColor = NSColor(srgbRed: 0.52, green: 0.80, blue: 1.0, alpha: 0.90).cgColor
             arrowHeadLayer.strokeColor = nil
 
-            cardsRootLayer.zPosition = 3
+            blocksRootLayer.zPosition = 3
 
             focusHaloLayer.zPosition = 4
             focusHaloLayer.fillColor = nil
-            focusHaloLayer.lineWidth = 2.4
+            focusHaloLayer.lineWidth = 2.0
 
             root.addSublayer(coverLayer)
             root.addSublayer(backdropLayer)
             root.addSublayer(arrowsLayer)
             root.addSublayer(arrowHeadLayer)
-            root.addSublayer(cardsRootLayer)
+            root.addSublayer(blocksRootLayer)
             root.addSublayer(focusHaloLayer)
         }
     }
@@ -358,7 +388,7 @@ final class NeighborhoodTransitionOverlay: NSView {
         backdropLayer.frame = bounds
         arrowsLayer.frame = bounds
         arrowHeadLayer.frame = bounds
-        cardsRootLayer.frame = bounds
+        blocksRootLayer.frame = bounds
         focusHaloLayer.frame = bounds
         CATransaction.commit()
     }
@@ -375,7 +405,7 @@ final class NeighborhoodTransitionOverlay: NSView {
 
         coverLayer.frame = bounds
         coverLayer.backgroundColor = plan.backgroundColor.cgColor
-        coverLayer.opacity = plan.reduceMotion ? 0 : 1
+        coverLayer.opacity = (plan.reduceMotion || plan.items.isEmpty) ? 0 : 1
 
         backdropLayer.frame = bounds
         backdropLayer.contents = plan.backdropImage
@@ -393,19 +423,19 @@ final class NeighborhoodTransitionOverlay: NSView {
         focusHaloLayer.path = nil
         focusHaloLayer.opacity = 0
 
-        cardsRootLayer.frame = bounds
-        cardsRootLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
-        cardGroups.removeAll(keepingCapacity: true)
+        blocksRootLayer.frame = bounds
+        blocksRootLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+        blockGroups.removeAll(keepingCapacity: true)
 
-        if !plan.reduceMotion {
-            cardGroups.reserveCapacity(plan.items.count)
+        if !plan.reduceMotion && !plan.items.isEmpty {
+            blockGroups.reserveCapacity(plan.items.count)
             for item in plan.items {
                 let container = CALayer()
                 container.frame = item.startRect
-                container.cornerRadius = 9
+                container.cornerRadius = 0
                 container.masksToBounds = true
                 container.backgroundColor = NSColor.clear.cgColor
-                // Keep focus card above neighbor cards
+                // Keep focus block above neighbor blocks
                 container.zPosition = item.node.role == .focus ? 10 : 1
 
                 var srcLayer: CALayer?
@@ -414,31 +444,28 @@ final class NeighborhoodTransitionOverlay: NSView {
                     s.frame = container.bounds
                     s.contents = crop
                     s.contentsGravity = .resizeAspectFill
-                    s.cornerRadius = 9
                     s.masksToBounds = true
-                    s.borderWidth = item.node.role == .focus ? 2.0 : 1.2
-                    s.borderColor = item.node.kindColor.withAlphaComponent(0.88).cgColor
                     container.addSublayer(s)
                     srcLayer = s
                 }
 
-                let cLayer = CALayer()
-                cLayer.frame = container.bounds
-                cLayer.contents = item.graphCardImage
-                cLayer.contentsGravity = .resize
-                container.addSublayer(cLayer)
+                let bLayer = CALayer()
+                bLayer.frame = container.bounds
+                bLayer.contents = item.graphBlockImage
+                bLayer.contentsGravity = .resize
+                container.addSublayer(bLayer)
 
-                cardsRootLayer.addSublayer(container)
-                cardGroups.append(CardLayerGroup(
+                blocksRootLayer.addSublayer(container)
+                blockGroups.append(BlockLayerGroup(
                     item: item,
                     container: container,
                     sourceLayer: srcLayer,
-                    cardLayer: cLayer
+                    blockLayer: bLayer
                 ))
             }
 
             if let focus = plan.items.first(where: { $0.node.role == .focus }) {
-                focusHaloLayer.strokeColor = focus.node.kindColor.withAlphaComponent(0.85).cgColor
+                focusHaloLayer.strokeColor = focus.node.kindColor.withAlphaComponent(0.82).cgColor
             }
         }
 
@@ -477,8 +504,8 @@ final class NeighborhoodTransitionOverlay: NSView {
         arrowHeadLayer.opacity = 0
         focusHaloLayer.path = nil
         focusHaloLayer.opacity = 0
-        cardsRootLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
-        cardGroups.removeAll()
+        blocksRootLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+        blockGroups.removeAll()
         CATransaction.commit()
 
         isHidden = true
@@ -509,7 +536,7 @@ final class NeighborhoodTransitionOverlay: NSView {
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
 
-        if plan.reduceMotion {
+        if plan.reduceMotion || blockGroups.isEmpty {
             coverLayer.opacity = 0
             backdropLayer.opacity = plan.backdropImage != nil ? Float(1 - e) : 0
             return
@@ -524,25 +551,25 @@ final class NeighborhoodTransitionOverlay: NSView {
     }
 
     private func applyAtlasToGraph(p: CGFloat, e: CGFloat, plan: NeighborhoodTransitionPlan) {
-        // 1. Source viewport snapshot fades out over the first 55%, while solid cover holds until cards land
+        // 1. Source viewport snapshot fades out over the first 55%, while solid cover holds until blocks settle
         let backdropFade = 1.0 - smoothstep(0.04, 0.56, p)
         backdropLayer.opacity = plan.backdropImage != nil ? Float(backdropFade) : 0
 
-        let coverFade = 1.0 - smoothstep(0.84, 1.0, p)
+        let coverFade = 1.0 - smoothstep(0.89, 0.99, p)
         coverLayer.opacity = Float(coverFade)
 
-        let overlayDissolve = 1.0 - smoothstep(0.90, 1.0, p)
+        let overlayDissolve = 1.0 - smoothstep(0.91, 1.0, p)
 
-        // 2. Interpolate each card from projected atlas / edge ingress to graph destination
+        // 2. Interpolate each source block from projected atlas / edge ingress to its live GPU sheet position
+        // note: finish block motion by p=0.90 so every block sits pixel-exact over its live GPU sheet before cover fades
         var currentRects: [CGRect] = []
-        currentRects.reserveCapacity(cardGroups.count)
+        currentRects.reserveCapacity(blockGroups.count)
         var focusRect: CGRect?
 
-        for group in cardGroups {
+        for group in blockGroups {
             let item = group.item
-            // Slight stagger so focus lifts immediately and neighbors follow smoothly
-            let stagger: CGFloat = item.node.role == .focus ? 0.0 : (item.isFromViewport ? 0.04 : 0.08)
-            let localP = min(max((p - stagger) / max(1.0 - stagger, 0.01), 0), 1)
+            let stagger: CGFloat = item.node.role == .focus ? 0.0 : (item.isFromViewport ? 0.03 : 0.05)
+            let localP = min(max((p - stagger) / max(0.90 - stagger, 0.01), 0), 1)
             let localE = easeInOutCubic(localP)
 
             let rect = lerpRect(item.startRect, item.endRect, t: localE)
@@ -554,45 +581,45 @@ final class NeighborhoodTransitionOverlay: NSView {
             group.container.frame = rect
             let localBounds = CGRect(origin: .zero, size: rect.size)
             group.sourceLayer?.frame = localBounds
-            group.cardLayer.frame = localBounds
+            group.blockLayer.frame = localBounds
 
-            let cardAlpha: CGFloat
+            let blockAlpha: CGFloat
             if item.isFromViewport {
-                cardAlpha = overlayDissolve
+                blockAlpha = overlayDissolve
             } else {
-                cardAlpha = smoothstep(0.0, 0.35, localP) * overlayDissolve
+                blockAlpha = smoothstep(0.0, 0.35, localP) * overlayDissolve
             }
-            group.container.opacity = Float(cardAlpha)
+            group.container.opacity = Float(blockAlpha)
 
             if let srcLayer = group.sourceLayer {
-                let crossfade = smoothstep(0.16, 0.62, localP)
+                let crossfade = smoothstep(0.14, 0.58, localP)
                 srcLayer.opacity = Float(1.0 - crossfade)
-                group.cardLayer.opacity = Float(crossfade)
+                group.blockLayer.opacity = Float(crossfade)
             } else {
-                group.cardLayer.opacity = 1.0
+                group.blockLayer.opacity = 1.0
             }
         }
 
         // 3. Focus highlight halo pulses smoothly during flight
         if let fRect = focusRect {
-            let haloInset: CGFloat = -4.0 - 4.0 * sin(p * .pi)
+            let haloInset: CGFloat = -3.0 - 3.5 * sin(p * .pi)
             let haloRect = fRect.insetBy(dx: haloInset, dy: haloInset)
-            focusHaloLayer.path = CGPath(roundedRect: haloRect, cornerWidth: 11, cornerHeight: 11, transform: nil)
-            focusHaloLayer.opacity = Float(sin(p * .pi) * 0.75 * overlayDissolve)
+            focusHaloLayer.path = CGPath(roundedRect: haloRect, cornerWidth: 4, cornerHeight: 4, transform: nil)
+            focusHaloLayer.opacity = Float(sin(p * .pi) * 0.65 * overlayDissolve)
         } else {
             focusHaloLayer.opacity = 0
         }
 
-        // 4. Curved arrows between settling nodes draw in smoothly during mid-to-late flight
-        let arrowAlpha = smoothstep(0.24, 0.64, p) * overlayDissolve
+        // 4. Curved arrows between settling blocks draw in smoothly once blocks separate into their lanes
+        let arrowAlpha = smoothstep(0.42, 0.80, p) * overlayDissolve
         if arrowAlpha > 0.01, !plan.edges.isEmpty {
             let (shaftPath, headPath) = buildArrowPaths(edges: plan.edges, rects: currentRects, items: plan.items)
             arrowsLayer.path = shaftPath
-            arrowsLayer.strokeEnd = smoothstep(0.22, 0.76, p)
+            arrowsLayer.strokeEnd = smoothstep(0.40, 0.84, p)
             arrowsLayer.opacity = Float(arrowAlpha)
 
             arrowHeadLayer.path = headPath
-            arrowHeadLayer.opacity = Float(smoothstep(0.52, 0.80, p) * overlayDissolve)
+            arrowHeadLayer.opacity = Float(smoothstep(0.64, 0.86, p) * overlayDissolve)
         } else {
             arrowsLayer.opacity = 0
             arrowHeadLayer.opacity = 0
@@ -601,18 +628,18 @@ final class NeighborhoodTransitionOverlay: NSView {
 
     private func applyGraphToAtlas(p: CGFloat, e: CGFloat, plan: NeighborhoodTransitionPlan) {
         // 1. Graph snapshot fades out quickly while live Code Atlas underneath is revealed
-        let backdropFade = 1.0 - smoothstep(0.0, 0.42, p)
+        let backdropFade = 1.0 - smoothstep(0.0, 0.40, p)
         backdropLayer.opacity = plan.backdropImage != nil ? Float(backdropFade) : 0
 
-        let coverFade = (1.0 - smoothstep(0.18, 0.78, p)) * 0.65
+        let coverFade = (1.0 - smoothstep(0.15, 0.72, p)) * 0.60
         coverLayer.opacity = Float(coverFade)
 
-        // 2. Cards glide back from graph positions to atlas locations (or exit via viewport edges)
+        // 2. Source blocks glide back from graph positions to atlas locations (or exit via viewport edges)
         var currentRects: [CGRect] = []
-        currentRects.reserveCapacity(cardGroups.count)
+        currentRects.reserveCapacity(blockGroups.count)
         var focusRect: CGRect?
 
-        for group in cardGroups {
+        for group in blockGroups {
             let item = group.item
             let rect = lerpRect(item.startRect, item.endRect, t: e)
             currentRects.append(rect)
@@ -623,22 +650,22 @@ final class NeighborhoodTransitionOverlay: NSView {
             group.container.frame = rect
             let localBounds = CGRect(origin: .zero, size: rect.size)
             group.sourceLayer?.frame = localBounds
-            group.cardLayer.frame = localBounds
-            group.cardLayer.opacity = 1.0
+            group.blockLayer.frame = localBounds
+            group.blockLayer.opacity = 1.0
 
-            let cardAlpha: CGFloat
+            let blockAlpha: CGFloat
             if item.isFromViewport {
-                cardAlpha = 1.0 - smoothstep(0.62, 0.98, p)
+                blockAlpha = 1.0 - smoothstep(0.62, 0.98, p)
             } else {
-                cardAlpha = 1.0 - smoothstep(0.28, 0.78, p)
+                blockAlpha = 1.0 - smoothstep(0.28, 0.78, p)
             }
-            group.container.opacity = Float(cardAlpha)
+            group.container.opacity = Float(blockAlpha)
         }
 
         if let fRect = focusRect {
             let haloRect = fRect.insetBy(dx: -3, dy: -3)
-            focusHaloLayer.path = CGPath(roundedRect: haloRect, cornerWidth: 10, cornerHeight: 10, transform: nil)
-            focusHaloLayer.opacity = Float(sin(p * .pi) * 0.55)
+            focusHaloLayer.path = CGPath(roundedRect: haloRect, cornerWidth: 4, cornerHeight: 4, transform: nil)
+            focusHaloLayer.opacity = Float(sin(p * .pi) * 0.50)
         } else {
             focusHaloLayer.opacity = 0
         }

@@ -17,25 +17,39 @@ final class Viewer: NSView {
         let duration: CFTimeInterval
     }
 
+    private struct PendingSceneRebuild {
+        let generation: UInt64
+        let hiddenLayers: Set<FileLayer>
+        let filteredIndex: AtlasIndex
+        let scene: AtlasScene
+    }
+
     private static let readingScale: CGFloat = 1.0
     private static let defaultMinScale: CGFloat = 0.005
     private static let maxScale: CGFloat = 8.0
     private static let minGestureUpdateInterval: CFTimeInterval = 1.0 / 120.0
+    private static let busyIndicatorDelay: CFTimeInterval = 0.1
     fileprivate static let clickThreshold: CGFloat = 4.0
 
-    private let atlasScene: AtlasScene
+    private let fullIndex: AtlasIndex
+    private var filteredIndex: AtlasIndex
+    private let layerCounts: [FileLayer: Int]
+    private var atlasScene: AtlasScene
     private let canvasView: AtlasSCNView
     private let transitionOverlay: NeighborhoodTransitionOverlay
     private let hoverInspector: HoverInspectorView
-    private let hudView: HUDContainerView
+    private let emptyStateView: EmptyFilterStateView
+    private let controlsPanel: ControlsPanelView
 
-    private let backButton: NSButton
-    private let forwardButton: NSButton
-    private let graphContextSeparator: NSView
-    private let graphContextButton: NSButton
-    private let zoomOutButton: NSButton
-    private let zoomResetButton: NSButton
-    private let zoomInButton: NSButton
+    private var hiddenLayers: Set<FileLayer> = []
+    private var appliedHiddenLayers: Set<FileLayer> = []
+
+    private let rebuildQueue = DispatchQueue(label: "com.codeatlas.filter-rebuild", qos: .userInitiated)
+    private let rebuildLock = NSLock()
+    private var latestRebuildGeneration: UInt64 = 0
+    private var completedRebuild: PendingSceneRebuild?
+    private var busyFeedbackTimer: Timer?
+    private var _filterRebuildCount = 0
 
     private var center: CGPoint = .zero
     private var scale: CGFloat = 1.0
@@ -57,13 +71,14 @@ final class Viewer: NSView {
     private var lastSceneUpdateTime: CFTimeInterval = 0
     private var _sceneUpdateCount = 0
 
-    // Cached HUD state to avoid redundant AppKit invalidations during gestures
-    private var lastHUDZoomPercent: Int = -1
-    private var lastHUDBackEnabled: Bool?
-    private var lastHUDForwardEnabled: Bool?
-    private var lastHUDGraphSymbol: String? = "__uninitialized__"
-
     init(index: AtlasIndex) {
+        self.fullIndex = index
+        self.filteredIndex = index
+        var counts: [FileLayer: Int] = [:]
+        for file in index.files {
+            counts[FileLayer.classify(file.path), default: 0] += 1
+        }
+        self.layerCounts = counts
         self.atlasScene = AtlasScene(index: index)
         self.canvasView = AtlasSCNView(
             frame: .zero,
@@ -71,20 +86,14 @@ final class Viewer: NSView {
         )
         self.transitionOverlay = NeighborhoodTransitionOverlay(frame: .zero)
         self.hoverInspector = HoverInspectorView(frame: .zero)
-        self.hudView = HUDContainerView(frame: .zero)
-
-        self.backButton = Viewer.makeIconButton(symbol: "chevron.left", tooltip: "Jump Back (⌃O)")
-        self.forwardButton = Viewer.makeIconButton(symbol: "chevron.right", tooltip: "Jump Forward (⌃I)")
-        self.graphContextSeparator = Viewer.makeSeparator()
-        self.graphContextButton = NSButton(title: "", target: nil, action: nil)
-        self.zoomOutButton = Viewer.makeIconButton(symbol: "minus", tooltip: "Zoom Out (-)")
-        self.zoomResetButton = NSButton(title: "100%", target: nil, action: nil)
-        self.zoomInButton = Viewer.makeIconButton(symbol: "plus", tooltip: "Zoom In (+)")
+        self.emptyStateView = EmptyFilterStateView(frame: .zero)
+        self.controlsPanel = ControlsPanelView(frame: .zero)
 
         super.init(frame: .zero)
 
         setupCanvas()
-        setupHUD()
+        setupControls()
+        updateEmptyState()
         updateHUD()
     }
 
@@ -96,6 +105,7 @@ final class Viewer: NSView {
     deinit {
         animationTimer?.invalidate()
         coalesceTimer?.invalidate()
+        busyFeedbackTimer?.invalidate()
         transitionOverlay.cancel()
     }
 
@@ -138,6 +148,85 @@ final class Viewer: NSView {
     var activeTransitionDirection: NeighborhoodTransitionDirection? { transitionOverlay.currentDirection }
     var activeTransitionItemCount: Int { transitionOverlay.itemCount }
     var transitionOverlayView: NeighborhoodTransitionOverlay { transitionOverlay }
+    var controlsPanelView: ControlsPanelView { controlsPanel }
+    var emptyFilterStateView: EmptyFilterStateView { emptyStateView }
+    var currentHiddenLayers: Set<FileLayer> { hiddenLayers }
+    var visibleFileCount: Int { filteredIndex.files.count }
+    var fileCountsByLayer: [FileLayer: Int] { layerCounts }
+    var isControlsPanelExpanded: Bool { controlsPanel.isExpanded }
+    var isShowingEmptyFilterState: Bool { !emptyStateView.isHidden }
+    var isBusyRebuildingFilter: Bool { controlsPanel.isBusy }
+    var filterRebuildCount: Int { _filterRebuildCount }
+    var canJumpBack: Bool { !backStack.isEmpty }
+    var canJumpForward: Bool { !forwardStack.isEmpty }
+
+    func setControlsPanelExpanded(_ expanded: Bool) {
+        controlsPanel.setExpanded(expanded)
+    }
+
+    func setLayer(_ layer: FileLayer, visible: Bool) {
+        var next = hiddenLayers
+        if visible {
+            next.remove(layer)
+        } else {
+            next.insert(layer)
+        }
+        setHiddenLayers(next)
+    }
+
+    func showAllLayers() {
+        setHiddenLayers([])
+    }
+
+    func setHiddenLayers(_ newHidden: Set<FileLayer>) {
+        hiddenLayers = newHidden
+        controlsPanel.updateLayers(counts: layerCounts, hidden: hiddenLayers)
+
+        rebuildLock.lock()
+        latestRebuildGeneration &+= 1
+        let gen = latestRebuildGeneration
+        completedRebuild = nil
+        rebuildLock.unlock()
+
+        if newHidden == appliedHiddenLayers {
+            cancelBusyFeedback()
+            return
+        }
+
+        scheduleBusyFeedback(for: gen)
+
+        let sourceIndex = fullIndex
+        rebuildQueue.async { [weak self] in
+            guard let self else { return }
+            if !self.isCurrentRebuildGeneration(gen) { return }
+            let filtered = sourceIndex.filtered(hiding: newHidden)
+            if !self.isCurrentRebuildGeneration(gen) { return }
+            let newScene = AtlasScene(index: filtered)
+
+            self.rebuildLock.lock()
+            let stillCurrent = (gen == self.latestRebuildGeneration)
+            if stillCurrent {
+                self.completedRebuild = PendingSceneRebuild(
+                    generation: gen,
+                    hiddenLayers: newHidden,
+                    filteredIndex: filtered,
+                    scene: newScene
+                )
+            }
+            self.rebuildLock.unlock()
+
+            if stillCurrent {
+                DispatchQueue.main.async { [weak self] in
+                    self?.applyCompletedRebuildIfNeeded()
+                }
+            }
+        }
+    }
+
+    func flushPendingFilterRebuild() {
+        rebuildQueue.sync {}
+        applyCompletedRebuildIfNeeded()
+    }
 
     func cancelTransition() {
         transitionOverlay.cancel()
@@ -181,98 +270,126 @@ final class Viewer: NSView {
         ])
     }
 
-    private func setupHUD() {
-        hudView.translatesAutoresizingMaskIntoConstraints = false
-        hudView.material = .hudWindow
-        hudView.blendingMode = .withinWindow
-        hudView.state = .active
-        hudView.wantsLayer = true
-        hudView.layer?.cornerRadius = 10
-        hudView.layer?.masksToBounds = true
-        hudView.layer?.borderWidth = 0.5
-        hudView.layer?.borderColor = NSColor.separatorColor.cgColor
+    private func setupControls() {
+        emptyStateView.translatesAutoresizingMaskIntoConstraints = false
+        emptyStateView.onShowAllLayers = { [weak self] in
+            self?.showAllLayers()
+            self?.window?.makeFirstResponder(self)
+        }
+        addSubview(emptyStateView)
 
-        backButton.target = self
-        backButton.action = #selector(jumpBackAction)
-
-        forwardButton.target = self
-        forwardButton.action = #selector(jumpForwardAction)
-
-        graphContextButton.bezelStyle = .recessed
-        graphContextButton.isBordered = false
-        graphContextButton.font = .systemFont(ofSize: 11, weight: .medium)
-        graphContextButton.target = self
-        graphContextButton.action = #selector(exitGraphAction)
-        graphContextButton.toolTip = "Return to Code Atlas (Esc)"
-        graphContextButton.refusesFirstResponder = true
-        graphContextButton.isHidden = true
-        graphContextSeparator.isHidden = true
-
-        zoomOutButton.target = self
-        zoomOutButton.action = #selector(zoomOutAction)
-
-        zoomResetButton.bezelStyle = .recessed
-        zoomResetButton.isBordered = false
-        zoomResetButton.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-        zoomResetButton.target = self
-        zoomResetButton.action = #selector(resetViewAction)
-        zoomResetButton.toolTip = "Fit View (0)"
-        zoomResetButton.refusesFirstResponder = true
-        zoomResetButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
-
-        zoomInButton.target = self
-        zoomInButton.action = #selector(zoomInAction)
-
-        let stack = NSStackView(views: [
-            backButton,
-            forwardButton,
-            graphContextSeparator,
-            graphContextButton,
-            Viewer.makeSeparator(),
-            zoomOutButton,
-            zoomResetButton,
-            zoomInButton,
-        ])
-        stack.orientation = .horizontal
-        stack.alignment = .centerY
-        stack.spacing = 4
-        stack.translatesAutoresizingMaskIntoConstraints = false
-
-        hudView.addSubview(stack)
-        addSubview(hudView)
+        controlsPanel.translatesAutoresizingMaskIntoConstraints = false
+        controlsPanel.onJumpBack = { [weak self] in self?.jumpBackAction() }
+        controlsPanel.onJumpForward = { [weak self] in self?.jumpForwardAction() }
+        controlsPanel.onExitGraph = { [weak self] in self?.exitGraphAction() }
+        controlsPanel.onZoomOut = { [weak self] in self?.zoomOutAction() }
+        controlsPanel.onZoomReset = { [weak self] in self?.resetViewAction() }
+        controlsPanel.onZoomIn = { [weak self] in self?.zoomInAction() }
+        controlsPanel.onToggleLayer = { [weak self] layer, visible in
+            self?.setLayer(layer, visible: visible)
+            self?.window?.makeFirstResponder(self)
+        }
+        controlsPanel.onShowAllLayers = { [weak self] in
+            self?.showAllLayers()
+            self?.window?.makeFirstResponder(self)
+        }
+        controlsPanel.onExpandedChanged = { [weak self] _ in
+            self?.hoverInspector.clear()
+            self?.window?.makeFirstResponder(self)
+        }
+        controlsPanel.updateLayers(counts: layerCounts, hidden: hiddenLayers)
+        addSubview(controlsPanel)
 
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: hudView.leadingAnchor, constant: 8),
-            stack.trailingAnchor.constraint(equalTo: hudView.trailingAnchor, constant: -8),
-            stack.topAnchor.constraint(equalTo: hudView.topAnchor, constant: 6),
-            stack.bottomAnchor.constraint(equalTo: hudView.bottomAnchor, constant: -6),
+            emptyStateView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            emptyStateView.centerYAnchor.constraint(equalTo: centerYAnchor),
 
-            hudView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            hudView.topAnchor.constraint(equalTo: topAnchor, constant: 12),
+            controlsPanel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            controlsPanel.topAnchor.constraint(equalTo: topAnchor, constant: 12),
         ])
     }
 
-    private static func makeIconButton(symbol: String, tooltip: String) -> NSButton {
-        let button = NSButton(frame: .zero)
-        button.bezelStyle = .recessed
-        button.isBordered = false
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
-        button.imagePosition = .imageOnly
-        button.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
-        button.toolTip = tooltip
-        button.refusesFirstResponder = true
-        button.widthAnchor.constraint(equalToConstant: 24).isActive = true
-        button.heightAnchor.constraint(equalToConstant: 22).isActive = true
-        return button
+    // MARK: - Filter Rebuild Lifecycle
+
+    private func isCurrentRebuildGeneration(_ gen: UInt64) -> Bool {
+        rebuildLock.lock()
+        let matches = (gen == latestRebuildGeneration)
+        rebuildLock.unlock()
+        return matches
     }
 
-    private static func makeSeparator() -> NSView {
-        let sep = NSBox(frame: .zero)
-        sep.boxType = .separator
-        sep.translatesAutoresizingMaskIntoConstraints = false
-        sep.widthAnchor.constraint(equalToConstant: 1).isActive = true
-        sep.heightAnchor.constraint(equalToConstant: 16).isActive = true
-        return sep
+    private func scheduleBusyFeedback(for generation: UInt64) {
+        busyFeedbackTimer?.invalidate()
+        let timer = Timer(timeInterval: Self.busyIndicatorDelay, repeats: false) { [weak self] _ in
+            guard let self, self.isCurrentRebuildGeneration(generation), self.hiddenLayers != self.appliedHiddenLayers else {
+                return
+            }
+            self.controlsPanel.setBusy(true)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        busyFeedbackTimer = timer
+    }
+
+    private func cancelBusyFeedback() {
+        busyFeedbackTimer?.invalidate()
+        busyFeedbackTimer = nil
+        controlsPanel.setBusy(false)
+    }
+
+    private func applyCompletedRebuildIfNeeded() {
+        rebuildLock.lock()
+        let pending = completedRebuild
+        let currentGen = latestRebuildGeneration
+        if pending?.generation == currentGen {
+            completedRebuild = nil
+        }
+        rebuildLock.unlock()
+
+        guard let pending, pending.generation == currentGen else { return }
+
+        cancelBusyFeedback()
+        coalesceTimer?.invalidate()
+        coalesceTimer = nil
+        needsSceneUpdate = false
+        stopAnimation()
+        ignoreMomentum = true
+        hoverInspector.clear()
+        transitionOverlay.cancel()
+        backStack.removeAll()
+        forwardStack.removeAll()
+
+        filteredIndex = pending.filteredIndex
+        appliedHiddenLayers = pending.hiddenLayers
+        atlasScene = pending.scene
+        _filterRebuildCount += 1
+
+        if let sym = graphSymbol,
+           filteredIndex.files.isEmpty || atlasScene.symbolNeighborhood(for: sym) == nil {
+            graphSymbol = nil
+        }
+
+        canvasView.scene = atlasScene.scene
+        canvasView.pointOfView = atlasScene.scene.rootNode.childNode(withName: "camera", recursively: false)
+        updateEmptyState()
+
+        if bounds.size.width > 0, bounds.size.height > 0 {
+            initializedCamera = true
+            lastViewport = bounds.size
+            let (initialCenter, initialScale) = atlasScene.initialCamera(graphSymbol: graphSymbol, viewport: bounds.size)
+            minScale = min(Self.defaultMinScale, initialScale * 0.5)
+            center = initialCenter
+            scale = clampScale(initialScale)
+            applySceneUpdate()
+        } else {
+            initializedCamera = false
+            updateHUD()
+        }
+    }
+
+    private func updateEmptyState() {
+        let isEmpty = filteredIndex.files.isEmpty
+        emptyStateView.update(hiddenFileCount: fullIndex.files.count)
+        emptyStateView.isHidden = !isEmpty
     }
 
     // MARK: - Scene & HUD Sync (Coalesced for Gestures)
@@ -313,36 +430,14 @@ final class Viewer: NSView {
     }
 
     private func updateHUD() {
-        let canBack = !backStack.isEmpty
-        if lastHUDBackEnabled != canBack {
-            lastHUDBackEnabled = canBack
-            backButton.isEnabled = canBack
-        }
-
-        let canForward = !forwardStack.isEmpty
-        if lastHUDForwardEnabled != canForward {
-            lastHUDForwardEnabled = canForward
-            forwardButton.isEnabled = canForward
-        }
-
-        if lastHUDGraphSymbol != graphSymbol {
-            lastHUDGraphSymbol = graphSymbol
-            if let sym = graphSymbol {
-                let name = atlasScene.symbolNeighborhood(for: sym)?.focusName ?? sym
-                graphContextButton.title = "← \(name)"
-                graphContextButton.isHidden = false
-                graphContextSeparator.isHidden = false
-            } else {
-                graphContextButton.isHidden = true
-                graphContextSeparator.isHidden = true
-            }
-        }
-
+        let graphTitle = graphSymbol.map { atlasScene.symbolNeighborhood(for: $0)?.focusName ?? $0 }
         let zoomPct = Int((scale * 100).rounded())
-        if lastHUDZoomPercent != zoomPct {
-            lastHUDZoomPercent = zoomPct
-            zoomResetButton.title = "\(zoomPct)%"
-        }
+        controlsPanel.updateNavigation(
+            canBack: !backStack.isEmpty,
+            canForward: !forwardStack.isEmpty,
+            graphTitle: graphTitle,
+            zoomPercent: zoomPct
+        )
     }
 
     private func clampScale(_ value: CGFloat) -> CGFloat {
@@ -490,6 +585,8 @@ final class Viewer: NSView {
         }
         let bgColor = (atlasScene.scene.background.contents as? NSColor)
             ?? NSColor(srgbRed: 0.055, green: 0.067, blue: 0.090, alpha: 1.0)
+        let reduceMotion = shouldReduceMotion
+        let destinationSnapshot = (!reduceMotion && direction == .atlasToGraph) ? captureCanvasSnapshot() : nil
         let plan = NeighborhoodTransitionPlanner.makePlan(
             direction: direction,
             neighborhood: neighborhood,
@@ -500,7 +597,8 @@ final class Viewer: NSView {
             viewport: bounds.size,
             backgroundColor: bgColor,
             backdropImage: snapshot,
-            reduceMotion: shouldReduceMotion,
+            destinationSnapshot: destinationSnapshot,
+            reduceMotion: reduceMotion,
             atlasPosition: { [atlasScene] id in
                 atlasScene.position(of: id, graphSymbol: nil)
             }
@@ -816,6 +914,9 @@ final class Viewer: NSView {
             case "-":
                 zoomOutAction()
                 return true
+            case "?":
+                controlsPanel.toggleExpanded()
+                return true
             default:
                 return false
             }
@@ -894,7 +995,10 @@ final class Viewer: NSView {
     }
 
     func handleHover(at viewPoint: CGPoint) {
-        guard animation == nil, !transitionOverlay.isActive, !hudView.frame.contains(viewPoint) else {
+        guard animation == nil,
+              !transitionOverlay.isActive,
+              emptyStateView.isHidden,
+              !controlsPanel.frame.contains(viewPoint) else {
             hoverInspector.clear()
             return
         }
@@ -905,7 +1009,7 @@ final class Viewer: NSView {
             info: info,
             cursorPoint: viewPoint,
             worldToScreen: { [weak self] in self?.worldToScreen($0) ?? .zero },
-            avoidRect: hudView.frame
+            avoidRect: controlsPanel.frame
         )
     }
 
@@ -915,6 +1019,7 @@ final class Viewer: NSView {
 
     func handleClick(at viewPoint: CGPoint) {
         window?.makeFirstResponder(self)
+        guard emptyStateView.isHidden else { return }
         jumpToTarget(at: viewPoint)
     }
 }
@@ -997,13 +1102,4 @@ private final class AtlasSCNView: SCNView {
         let loc = convert(event.locationInWindow, from: nil)
         owner?.handleClick(at: loc)
     }
-}
-
-// note: swallows trackpad/mouse events over the HUD overlay so they never bubble to canvas/window
-private final class HUDContainerView: NSVisualEffectView {
-    override func scrollWheel(with event: NSEvent) {}
-    override func magnify(with event: NSEvent) {}
-    override func smartMagnify(with event: NSEvent) {}
-    override func swipe(with event: NSEvent) {}
-    override func mouseDown(with event: NSEvent) {}
 }
