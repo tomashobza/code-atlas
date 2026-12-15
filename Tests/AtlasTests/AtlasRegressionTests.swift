@@ -423,4 +423,142 @@ struct AtlasRegressionTests {
         #expect(overlay.lastActiveStickyCount == 1)
         #expect(overlay.lastActiveSymbolCount == 1)
     }
+
+    @Test("Hover info reuses hitTarget for call sites, symbols, files, folders, and graph nodes")
+    @MainActor
+    func hoverInfoCoversAllTargetsAndViewerUpdates() {
+        let index = AtlasIndex(
+            files: [
+                AtlasFile(
+                    path: "apps/core/engine.ts",
+                    lines: [
+                        "export function caller() {",
+                        "  return helper();",
+                        "}",
+                        "export function helper() {",
+                        "  return 1;",
+                        "}",
+                    ],
+                    symbols: [
+                        AtlasSymbol(id: "apps/core/engine.ts#caller", name: "caller", kind: "function", startLine: 1, endLine: 3),
+                        AtlasSymbol(id: "apps/core/engine.ts#helper", name: "helper", kind: "function", startLine: 4, endLine: 6),
+                    ]
+                ),
+                AtlasFile(
+                    path: "packages/util/other.ts",
+                    lines: ["export const ok = true;"],
+                    symbols: []
+                ),
+            ],
+            calls: [
+                AtlasCall(from: "apps/core/engine.ts#caller", to: "apps/core/engine.ts#helper", file: "apps/core/engine.ts", line: 2, column: 9, endColumn: 15)
+            ]
+        )
+
+        let scene = AtlasScene(index: index)
+        let viewport = CGSize(width: 1180, height: 780)
+        let callerPos = scene.position(of: "apps/core/engine.ts#caller")!
+        scene.update(center: callerPos, scale: 1.0, viewport: viewport)
+
+        // 1. Call site hover
+        var callWorld: CGPoint?
+        for dx in stride(from: CGFloat(-180), through: CGFloat(180), by: 3) {
+            let pt = CGPoint(x: callerPos.x + dx, y: callerPos.y)
+            if scene.hitTarget(at: pt) == .callSite(targetID: "apps/core/engine.ts#helper") {
+                callWorld = pt
+                break
+            }
+        }
+        #expect(callWorld != nil)
+        if let callWorld {
+            let callHover = scene.hoverInfo(at: callWorld)
+            #expect(callHover?.target == .callSite(targetID: "apps/core/engine.ts#helper"))
+            #expect(callHover?.name == "helper")
+            #expect(callHover?.kind.contains("call") == true)
+            #expect(callHover?.location == "apps/core/engine.ts:4")
+            #expect(callHover?.hint.contains("jump") == true)
+            #expect(callHover?.isClickable == true)
+            #expect(callHover?.highlightWorldRect != nil)
+        }
+
+        // 2. Symbol hover (declaration line of caller, above call site)
+        let symHover = scene.hoverInfo(at: CGPoint(x: callerPos.x, y: callerPos.y + CodeLayoutMetrics.lineHeight))
+        #expect(symHover?.target == .symbol(id: "apps/core/engine.ts#caller"))
+        #expect(symHover?.name == "caller")
+        #expect(symHover?.kind == "function")
+        #expect(symHover?.location == "apps/core/engine.ts:1–3")
+        #expect(symHover?.isClickable == true)
+
+        // 3. File hover (file without symbols)
+        let otherPos = scene.position(of: "packages/util/other.ts")!
+        let fileHover = scene.hoverInfo(at: otherPos)
+        #expect(fileHover?.target == .file(path: "packages/util/other.ts"))
+        #expect(fileHover?.name == "other.ts")
+        #expect(fileHover?.kind == "file")
+        #expect(fileHover?.location.contains("packages/util/other.ts") == true)
+        #expect(fileHover?.isClickable == true)
+
+        // 4. Folder region hover (inside dir header band above the file)
+        let dirHover = scene.hoverInfo(at: CGPoint(x: otherPos.x, y: otherPos.y + 85))
+        #expect(dirHover?.target == nil)
+        #expect(dirHover?.kind == "folder")
+        #expect(dirHover?.name == "packages/util")
+        #expect(dirHover?.isClickable == false)
+
+        // 5. Contextual graph node hover
+        let graphHelperPos = scene.position(of: "apps/core/engine.ts#helper", graphSymbol: "apps/core/engine.ts#caller")!
+        let graphHover = scene.hoverInfo(at: graphHelperPos, graphSymbol: "apps/core/engine.ts#caller")
+        #expect(graphHover?.target == .graphNode(id: "apps/core/engine.ts#helper"))
+        #expect(graphHover?.name == "helper")
+        #expect(graphHover?.kind.contains("callee") == true)
+        #expect(graphHover?.isClickable == true)
+
+        // 6. Live Viewer hover updates & clears cleanly
+        let viewer = Viewer(index: index)
+        viewer.frame = NSRect(x: 0, y: 0, width: 1180, height: 780)
+        viewer.layoutSubtreeIfNeeded()
+        let symScreen = viewer.worldToScreen(CGPoint(x: callerPos.x, y: callerPos.y + CodeLayoutMetrics.lineHeight))
+        viewer.handleHover(at: symScreen)
+        #expect(viewer.currentHoverInfo?.name == "caller")
+        viewer.handleDragDelta(CGPoint(x: 4, y: 0))
+        #expect(viewer.currentHoverInfo == nil)
+    }
+
+    @Test("Clickable map file label works under cursor even outside the underlying file card")
+    @MainActor
+    func clickableMapLabelWorksOutsideUnderlyingFile() {
+        // Narrow file with a long filename so its mid-zoom header label overhangs past file.frame.maxX
+        let index = AtlasIndex(
+            files: [
+                AtlasFile(
+                    path: "apps/demo/veryLongDescriptiveFileName.ts",
+                    lines: ["const a = 1;", "const b = 2;", "const c = 3;", "const d = 4;"],
+                    symbols: []
+                )
+            ],
+            calls: []
+        )
+
+        let scene = AtlasScene(index: index)
+        let viewport = CGSize(width: 1180, height: 780)
+        let filePos = scene.position(of: "apps/demo/veryLongDescriptiveFileName.ts")!
+
+        // Mid-scale (0.20): file is ~38pt wide on screen while its header label is ~190pt wide -> overhangs right edge
+        scene.update(center: filePos, scale: 0.20, viewport: viewport)
+
+        // Find the right edge of the file card, then probe further right inside the overhanging header label
+        let hoverInside = scene.hoverInfo(at: filePos)
+        guard let fileFrame = hoverInside?.highlightWorldRect else {
+            Issue.record("Expected file frame from hoverInfo")
+            return
+        }
+
+        let overhangPoint = CGPoint(x: fileFrame.maxX + 120, y: fileFrame.maxY - 15)
+        #expect(!fileFrame.contains(overhangPoint), "Probe point must be outside the underlying file card")
+        #expect(scene.hitTarget(at: overhangPoint) == .file(path: "apps/demo/veryLongDescriptiveFileName.ts"))
+
+        let overhangHover = scene.hoverInfo(at: overhangPoint)
+        #expect(overhangHover?.target == .file(path: "apps/demo/veryLongDescriptiveFileName.ts"))
+        #expect(overhangHover?.isClickable == true)
+    }
 }

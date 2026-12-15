@@ -6,12 +6,33 @@ import SceneKit
 final class MapLabelsOverlay {
     struct SymbolInput {
         let index: Int
+        let id: String
         let name: String
         let kind: String
         let startLine: Int
         let endLine: Int
         let frame: CGRect
         let color: NSColor
+
+        init(
+            index: Int,
+            id: String = "",
+            name: String,
+            kind: String,
+            startLine: Int,
+            endLine: Int,
+            frame: CGRect,
+            color: NSColor
+        ) {
+            self.index = index
+            self.id = id
+            self.name = name
+            self.kind = kind
+            self.startLine = startLine
+            self.endLine = endLine
+            self.frame = frame
+            self.color = color
+        }
     }
 
     struct FileInput {
@@ -38,6 +59,7 @@ final class MapLabelsOverlay {
     private struct DirEntry {
         let index: Int
         let displayName: String
+        let countSuffix: String
         let frame: CGRect
         let priority: Double
         let isTopLandmark: Bool
@@ -45,18 +67,23 @@ final class MapLabelsOverlay {
 
     private struct SymbolEntry {
         let index: Int
+        let id: String
         let displayName: String
         let breadcrumbName: String
+        let kindTag: String
         let frame: CGRect
+        let startLine: Int
         let lineSpan: Int
         let kindColor: NSColor
         let textColor: NSColor
         let priority: Double
         let isTypeKind: Bool
+        let isSubstantial: Bool
     }
 
     private struct FileEntry {
         let index: Int
+        let path: String
         let displayName: String
         let breadcrumbPath: String
         let frame: CGRect
@@ -80,19 +107,32 @@ final class MapLabelsOverlay {
         case sticky
     }
 
+    private enum LabelHit {
+        case target(AtlasHitTarget)
+        case directory(index: Int)
+    }
+
+    private struct PlacedLabelHit {
+        let worldRect: CGRect
+        let renderingOrder: Int
+        let hit: LabelHit
+    }
+
     private struct CachedLabel {
         let node: SCNNode
         let sizePts: CGSize
         let bytes: Int
     }
 
-    // MARK: - Typography & Limits
+    // MARK: - Typography & Visual Styling
 
-    private static let dirLandmarkFont = NSFont.systemFont(ofSize: 13.5, weight: .bold)
+    private static let dirLandmarkFont = NSFont.systemFont(ofSize: 13.0, weight: .bold)
     private static let dirFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+    private static let dirCountFont = NSFont.monospacedDigitSystemFont(ofSize: 10.0, weight: .medium)
     private static let fileFont = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .semibold)
-    private static let symbolTypeFont = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .semibold)
-    private static let symbolFont = NSFont.monospacedSystemFont(ofSize: 11.0, weight: .medium)
+    private static let symbolTypeFont = NSFont.monospacedSystemFont(ofSize: 11.0, weight: .semibold)
+    private static let symbolFont = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .medium)
+    private static let kindChipFont = NSFont.monospacedSystemFont(ofSize: 9.0, weight: .bold)
     private static let stickyPathFont = NSFont.monospacedSystemFont(ofSize: 12.0, weight: .medium)
     private static let stickySymbolFont = NSFont.monospacedSystemFont(ofSize: 12.0, weight: .semibold)
 
@@ -106,36 +146,52 @@ final class MapLabelsOverlay {
         ceil(("M" as NSString).size(withAttributes: [.font: symbolTypeFont]).width * 10) / 10
     }()
 
-    private static let dirPadX: CGFloat = 8
-    private static let dirPadY: CGFloat = 4
-    private static let badgePadLeft: CGFloat = 9
-    private static let badgePadRight: CGFloat = 7
-    private static let badgePadY: CGFloat = 3
+    private static let dirIconWidth: CGFloat = 13
+    private static let dirPadLeft: CGFloat = 9
+    private static let dirPadRight: CGFloat = 9
+    private static let dirPadY: CGFloat = 4.5
+
+    private static let filePadLeft: CGFloat = 11
+    private static let filePadRight: CGFloat = 8
+    private static let filePadY: CGFloat = 3.5
+
+    private static let symChipSize: CGFloat = 14
+    private static let symPadLeft: CGFloat = 5
+    private static let symChipGap: CGFloat = 5
+    private static let symPadRight: CGFloat = 7
+    private static let symPadY: CGFloat = 3.0
+
     private static let stickyPadLeft: CGFloat = 12
     private static let stickyPadRight: CGFloat = 11
     private static let stickyPadY: CGFloat = 5.5
 
-    private static let dirLandmarkFill = NSColor(srgbRed: 0.032, green: 0.044, blue: 0.068, alpha: 0.86)
-    private static let dirLandmarkBorder = NSColor(srgbRed: 0.44, green: 0.56, blue: 0.74, alpha: 0.36)
-    private static let dirSecondaryFill = NSColor(srgbRed: 0.032, green: 0.044, blue: 0.068, alpha: 0.72)
-    private static let dirSecondaryBorder = NSColor(srgbRed: 0.34, green: 0.44, blue: 0.58, alpha: 0.22)
+    // Distinct palettes per tier: cool slate-blue folders vs elevated file headers vs dark glass symbol tags
+    private static let dirLandmarkFill = NSColor(srgbRed: 0.062, green: 0.100, blue: 0.165, alpha: 0.92)
+    private static let dirLandmarkBorder = NSColor(srgbRed: 0.38, green: 0.56, blue: 0.82, alpha: 0.58)
+    private static let dirSecondaryFill = NSColor(srgbRed: 0.052, green: 0.082, blue: 0.135, alpha: 0.84)
+    private static let dirSecondaryBorder = NSColor(srgbRed: 0.30, green: 0.44, blue: 0.64, alpha: 0.36)
+    private static let dirIconColor = NSColor(srgbRed: 0.52, green: 0.72, blue: 0.98, alpha: 0.92)
+    private static let dirCountColor = NSColor(srgbRed: 0.56, green: 0.69, blue: 0.84, alpha: 0.90)
 
-    private static let badgeFill = NSColor(srgbRed: 0.038, green: 0.052, blue: 0.078, alpha: 0.93)
-    private static let stickyFill = NSColor(srgbRed: 0.038, green: 0.052, blue: 0.080, alpha: 0.95)
-    private static let stickyBorder = NSColor(srgbRed: 0.36, green: 0.48, blue: 0.66, alpha: 0.55)
+    private static let fileHeaderFill = NSColor(srgbRed: 0.098, green: 0.135, blue: 0.196, alpha: 0.95)
+    private static let fileHeaderTopHighlight = NSColor(srgbRed: 0.34, green: 0.44, blue: 0.60, alpha: 0.45)
+
+    private static let symbolBadgeFill = NSColor(srgbRed: 0.045, green: 0.064, blue: 0.098, alpha: 0.88)
+    private static let stickyFill = NSColor(srgbRed: 0.048, green: 0.068, blue: 0.104, alpha: 0.96)
+    private static let stickyBorder = NSColor(srgbRed: 0.38, green: 0.52, blue: 0.72, alpha: 0.60)
     private static let shadowColor = NSColor(srgbRed: 0.01, green: 0.015, blue: 0.025, alpha: 0.85)
 
-    private static let dirLandmarkColor = NSColor(srgbRed: 0.93, green: 0.96, blue: 1.00, alpha: 1.0)
-    private static let dirSecondaryColor = NSColor(srgbRed: 0.73, green: 0.82, blue: 0.92, alpha: 1.0)
-    private static let fileBaseColor = NSColor(srgbRed: 0.94, green: 0.97, blue: 1.00, alpha: 1.0)
-    private static let stickyPathColor = NSColor(srgbRed: 0.77, green: 0.84, blue: 0.93, alpha: 1.0)
-    private static let stickySepColor = NSColor(srgbRed: 0.46, green: 0.55, blue: 0.68, alpha: 1.0)
+    private static let dirLandmarkColor = NSColor(srgbRed: 0.94, green: 0.97, blue: 1.00, alpha: 1.0)
+    private static let dirSecondaryColor = NSColor(srgbRed: 0.76, green: 0.85, blue: 0.96, alpha: 1.0)
+    private static let fileBaseColor = NSColor(srgbRed: 0.95, green: 0.97, blue: 1.00, alpha: 1.0)
+    private static let stickyPathColor = NSColor(srgbRed: 0.78, green: 0.85, blue: 0.94, alpha: 1.0)
+    private static let stickySepColor = NSColor(srgbRed: 0.48, green: 0.58, blue: 0.72, alpha: 1.0)
 
-    private static let maxVisibleDirs = 30
-    private static let maxVisibleFiles = 48
-    private static let maxVisibleSymbols = 84
-    private static let maxTotalVisibleLabels = 110
-    private static let maxSymbolsPerFile = 28
+    private static let maxVisibleDirs = 28
+    private static let maxVisibleFiles = 44
+    private static let maxVisibleSymbols = 64
+    private static let maxTotalVisibleLabels = 104
+    private static let maxSymbolsPerFile = 14
 
     private static let maxCachedLabels = 450
     private static let maxCacheBytes = 16 * 1024 * 1024
@@ -153,6 +209,7 @@ final class MapLabelsOverlay {
     private var cacheClock: UInt64 = 0
     private var totalCacheBytes: Int = 0
     private var activeKeys = Set<LabelKey>()
+    private var placedHits: [PlacedLabelHit] = []
 
     // Diagnostics for verification
     private(set) var lastActiveDirCount = 0
@@ -188,6 +245,7 @@ final class MapLabelsOverlay {
             DirEntry(
                 index: d.index,
                 displayName: Self.formatDirectoryName(d.name),
+                countSuffix: "\(d.fileCount)",
                 frame: d.frame,
                 priority: score,
                 isTopLandmark: score >= topCutoff && d.fileCount >= 3 && !Self.isSecondaryDirectory(d.name)
@@ -199,29 +257,45 @@ final class MapLabelsOverlay {
             let fileWeight = isTest ? 0.78 : 1.0
             let filePriority = (Double(f.symbols.count) * 14.0 + Double(f.callCount) * 6.0 + sqrt(Double(max(1, f.lineCount))) * 4.0) * fileWeight
 
-            let symbolEntries: [SymbolEntry] = f.symbols
-                .map { s in
+            // Rank symbols and deduplicate same-line declarations so only the most meaningful symbol per line competes
+            let rankedSymbols: [SymbolEntry] = f.symbols
+                .compactMap { s -> SymbolEntry? in
+                    let trimmed = s.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty, trimmed != "<anonymous>", trimmed != "default" else { return nil }
                     let isType = Self.isTypeKind(s.kind)
                     let span = max(1, s.endLine - s.startLine + 1)
+                    let lowerKind = s.kind.lowercased()
+                    let isFunc = lowerKind == "function" || lowerKind == "func" || lowerKind == "method"
+                    // note: locals are click targets, not map landmarks or enclosing scopes.
+                    guard isType || isFunc else { return nil }
+                    let isSubstantial = isType || span >= 4
                     let kindBoost: Double
                     if isType {
-                        kindBoost = 48.0
-                    } else if s.kind.lowercased() == "function" || s.kind.lowercased() == "func" {
+                        kindBoost = 56.0
+                    } else if lowerKind == "function" || lowerKind == "func" {
+                        kindBoost = 28.0
+                    } else if lowerKind == "method" {
                         kindBoost = 22.0
                     } else {
-                        kindBoost = 12.0
+                        kindBoost = 8.0
                     }
-                    let symPriority = kindBoost + sqrt(Double(span)) * 6.0
+                    let noisyPenalty: Double = (trimmed == "constructor" || trimmed.hasPrefix("_")) ? 0.65 : 1.0
+                    let symPriority = (kindBoost + sqrt(Double(span)) * 6.5) * noisyPenalty
+                    let resolvedID = s.id.isEmpty ? "\(f.path)#\(trimmed)" : s.id
                     return SymbolEntry(
                         index: s.index,
-                        displayName: Self.truncateTail(s.name, maxChars: 24),
-                        breadcrumbName: Self.truncateTail(s.name, maxChars: 34),
+                        id: resolvedID,
+                        displayName: Self.truncateTail(trimmed, maxChars: 24),
+                        breadcrumbName: Self.truncateTail(trimmed, maxChars: 34),
+                        kindTag: Self.kindMonogram(s.kind),
                         frame: s.frame,
+                        startLine: s.startLine,
                         lineSpan: span,
                         kindColor: s.color,
-                        textColor: Self.liftColorForDarkMap(s.color, towardWhite: isType ? 0.55 : 0.72),
+                        textColor: Self.liftColorForDarkMap(s.color, towardWhite: isType ? 0.52 : 0.70),
                         priority: symPriority,
-                        isTypeKind: isType
+                        isTypeKind: isType,
+                        isSubstantial: isSubstantial
                     )
                 }
                 .sorted { a, b in
@@ -229,17 +303,57 @@ final class MapLabelsOverlay {
                     return a.index < b.index
                 }
 
+            var seenStartLines = Set<Int>()
+            var dedupedSymbols: [SymbolEntry] = []
+            dedupedSymbols.reserveCapacity(rankedSymbols.count)
+            for sym in rankedSymbols where seenStartLines.insert(sym.startLine).inserted {
+                dedupedSymbols.append(sym)
+            }
+
             return FileEntry(
                 index: f.index,
+                path: f.path,
                 displayName: Self.truncateTail(f.fileName, maxChars: 26),
                 breadcrumbPath: Self.formatBreadcrumbPath(f.path, maxChars: 48),
                 frame: f.frame,
                 accentColor: f.accentColor,
-                textColor: Self.blend(Self.fileBaseColor, with: f.accentColor, fraction: 0.16),
+                textColor: Self.blend(Self.fileBaseColor, with: f.accentColor, fraction: 0.14),
                 priority: filePriority,
-                symbols: symbolEntries
+                symbols: dedupedSymbols
             )
         }
+    }
+
+    // MARK: - Clickable Map Label Hit Testing
+
+    func hitTarget(at world: CGPoint, stickyOnly: Bool = false) -> (target: AtlasHitTarget, labelRect: CGRect)? {
+        guard !rootNode.isHidden, world.x.isFinite, world.y.isFinite else { return nil }
+        var best: PlacedLabelHit?
+        for entry in placedHits {
+            if stickyOnly && entry.renderingOrder < 30 { continue }
+            guard case .target = entry.hit else { continue }
+            guard entry.worldRect.contains(world) else { continue }
+            if let current = best {
+                if entry.renderingOrder > current.renderingOrder {
+                    best = entry
+                }
+            } else {
+                best = entry
+            }
+        }
+        guard let best, case .target(let target) = best.hit else { return nil }
+        return (target, best.worldRect)
+    }
+
+    func directoryHit(at world: CGPoint) -> (dirIndex: Int, labelRect: CGRect)? {
+        guard !rootNode.isHidden, world.x.isFinite, world.y.isFinite else { return nil }
+        for entry in placedHits {
+            guard case .directory(let idx) = entry.hit else { continue }
+            if entry.worldRect.contains(world) {
+                return (idx, entry.worldRect)
+            }
+        }
+        return nil
     }
 
     // MARK: - Per-Frame Update
@@ -255,6 +369,7 @@ final class MapLabelsOverlay {
     ) {
         if graph {
             rootNode.isHidden = true
+            placedHits.removeAll(keepingCapacity: true)
             return
         }
         rootNode.isHidden = false
@@ -269,6 +384,7 @@ final class MapLabelsOverlay {
         placedRects.reserveCapacity(Self.maxTotalVisibleLabels)
         var nextActive = Set<LabelKey>()
         nextActive.reserveCapacity(Self.maxTotalVisibleLabels)
+        placedHits.removeAll(keepingCapacity: true)
 
         var placedDirs = 0
         var placedFiles = 0
@@ -311,6 +427,7 @@ final class MapLabelsOverlay {
             alpha: CGFloat,
             z: Double,
             renderingOrder: Int,
+            hit: LabelHit?,
             create: () -> CachedLabel
         ) {
             placedRects.append(screenRect.insetBy(dx: -padX * 0.5, dy: -padY * 0.5))
@@ -326,6 +443,18 @@ final class MapLabelsOverlay {
                 rootNode.addChildNode(node)
             }
 
+            if let hit, alpha > 0.12 {
+                let worldW = cached.sizePts.width / safeScale
+                let worldH = cached.sizePts.height / safeScale
+                let worldRect = CGRect(
+                    x: centerWorld.x - worldW * 0.5,
+                    y: centerWorld.y - worldH * 0.5,
+                    width: worldW,
+                    height: worldH
+                )
+                placedHits.append(PlacedLabelHit(worldRect: worldRect, renderingOrder: renderingOrder, hit: hit))
+            }
+
             switch tier {
             case .dir: placedDirs += 1
             case .file: placedFiles += 1
@@ -334,7 +463,6 @@ final class MapLabelsOverlay {
             }
         }
 
-        // Resolve the focused file + innermost enclosing symbol once for both sticky breadcrumb and focus badge priority
         let focus: (fileIdx: Int, symbol: SymbolEntry?)?
         if safeScale >= 0.14 && !visibleFileIndices.isEmpty {
             focus = resolveFocus(visibleFileIndices: visibleFileIndices, center: center, visibleRect: visibleRect)
@@ -342,9 +470,7 @@ final class MapLabelsOverlay {
             focus = nil
         }
 
-        // MARK: Helper Passes
-
-        let dirFadeOut = 1.0 - Self.smoothstep(safeScale, edge0: 0.46, edge1: 0.72)
+        let dirFadeOut = 1.0 - Self.smoothstep(safeScale, edge0: 0.44, edge1: 0.68)
         let fileFadeOut = 1.0 - Self.smoothstep(safeScale, edge0: 0.72, edge1: 0.92)
         let symFadeOut = 1.0 - Self.smoothstep(safeScale, edge0: 0.50, edge1: 0.70)
 
@@ -365,7 +491,6 @@ final class MapLabelsOverlay {
             let fileTopY = worldToScreen(CGPoint(x: file.frame.midX, y: file.frame.maxY)).y
             let fileBottomY = worldToScreen(CGPoint(x: file.frame.midX, y: file.frame.minY)).y
 
-            // Horizontal: flush with wide code card, centered over narrow strip; clear top-left HUD on normal windows
             let minLeftX: CGFloat = viewport.width > sizePts.width + 240 ? 220 : 14
             let maxLeftX = max(minLeftX, viewport.width - sizePts.width - 14)
             let desiredLeftX: CGFloat
@@ -376,7 +501,6 @@ final class MapLabelsOverlay {
             }
             let leftX = min(max(desiredLeftX, minLeftX), maxLeftX)
 
-            // Vertical: sticky at top of viewport while deep inside the file, rides with file top when scrolled up
             let pinnedTopY = viewport.height - 12
             let maxTopY = fileTopY + sizePts.height + 6
             let minTopY = min(pinnedTopY, fileBottomY + sizePts.height)
@@ -391,6 +515,7 @@ final class MapLabelsOverlay {
             guard screenRect.intersects(screenBounds) else { return }
 
             let centerWorld = screenToWorld(CGPoint(x: screenRect.midX, y: screenRect.midY))
+            let hitTarget: AtlasHitTarget = focus.symbol.map { .symbol(id: $0.id) } ?? .file(path: file.path)
             commitLabel(
                 key: key,
                 tier: .sticky,
@@ -400,7 +525,8 @@ final class MapLabelsOverlay {
                 padY: 8,
                 alpha: alphaIn,
                 z: 0.08,
-                renderingOrder: 30
+                renderingOrder: 30,
+                hit: .target(hitTarget)
             ) {
                 Self.makeStickyBreadcrumbLabel(
                     path: file.breadcrumbPath,
@@ -423,9 +549,9 @@ final class MapLabelsOverlay {
                 return da.index < db.index
             }
 
-            let isFitScale = safeScale < 0.05
-            let padX: CGFloat = isFitScale ? 18 : (safeScale < 0.12 ? 12 : 9)
-            let padY: CGFloat = isFitScale ? 12 : (safeScale < 0.12 ? 8 : 5)
+            let isFitScale = safeScale < 0.055
+            let padX: CGFloat = isFitScale ? 20 : (safeScale < 0.14 ? 14 : 10)
+            let padY: CGFloat = isFitScale ? 14 : (safeScale < 0.14 ? 9 : 6)
 
             for dIdx in sortedDirs {
                 if placedDirs >= Self.maxVisibleDirs || nextActive.count >= Self.maxTotalVisibleLabels { break }
@@ -434,17 +560,26 @@ final class MapLabelsOverlay {
                 let dirScreenH = dir.frame.height * safeScale
                 let extent = max(dirScreenW, dirScreenH)
 
-                if isFitScale && !dir.isTopLandmark && extent < 24 { continue }
+                if isFitScale && !dir.isTopLandmark && extent < 28 { continue }
 
-                let alphaIn: CGFloat = dir.isTopLandmark ? 1.0 : (0.72 + 0.28 * Self.smoothstep(extent, edge0: 14, edge1: 42))
+                let alphaIn: CGFloat = dir.isTopLandmark ? 1.0 : (0.72 + 0.28 * Self.smoothstep(extent, edge0: 16, edge1: 46))
                 let alpha = alphaIn * dirFadeOut
                 guard alpha > 0.04 else { continue }
 
                 let sizePts = measureDirSize(dir)
-                let topBlend = Self.smoothstep(dirScreenH, edge0: 95, edge1: 210)
-                let topAnchorY = dir.frame.maxY - (sizePts.height * 0.5 + 3) / safeScale
-                let anchorY = dir.frame.midY + (topAnchorY - dir.frame.midY) * topBlend
-                let anchorWorld = CGPoint(x: dir.frame.midX, y: anchorY)
+                // At mid-scale ride cleanly on top of the folder region's top edge so first-row files stay clear
+                let headerCenterY = dir.frame.maxY + (sizePts.height * 0.5 - 3.0) / safeScale
+                let overviewCenterY = dir.frame.maxY - min(dir.frame.height * 0.24, (sizePts.height * 0.5 + 4.0) / safeScale)
+                let topBlend = max(
+                    Self.smoothstep(dirScreenH, edge0: 60, edge1: 150),
+                    Self.smoothstep(safeScale, edge0: 0.055, edge1: 0.095)
+                )
+                let anchorY = overviewCenterY + (headerCenterY - overviewCenterY) * topBlend
+
+                let leftAlignBlend = Self.smoothstep(dirScreenW, edge0: sizePts.width + 24, edge1: sizePts.width + 90)
+                let leftAnchorX = dir.frame.minX + (sizePts.width * 0.5) / safeScale
+                let anchorX = dir.frame.midX + (leftAnchorX - dir.frame.midX) * leftAlignBlend
+                let anchorWorld = CGPoint(x: anchorX, y: anchorY)
 
                 let screenCenter = worldToScreen(anchorWorld)
                 let screenRect = CGRect(
@@ -464,20 +599,13 @@ final class MapLabelsOverlay {
                     padY: padY,
                     alpha: alpha,
                     z: 0.06,
-                    renderingOrder: 22
+                    renderingOrder: 22,
+                    hit: .directory(index: dIdx)
                 ) {
-                    let font = dir.isTopLandmark ? Self.dirLandmarkFont : Self.dirFont
-                    let color = dir.isTopLandmark ? Self.dirLandmarkColor : Self.dirSecondaryColor
-                    let fill = dir.isTopLandmark ? Self.dirLandmarkFill : Self.dirSecondaryFill
-                    let border = dir.isTopLandmark ? Self.dirLandmarkBorder : Self.dirSecondaryBorder
-                    return Self.makePillLabel(
+                    Self.makeDirectoryLabel(
                         text: dir.displayName,
-                        font: font,
-                        textColor: color,
-                        fillColor: fill,
-                        borderColor: border,
-                        accentColor: nil,
-                        cornerRadius: dir.isTopLandmark ? 5 : 4,
+                        countSuffix: dir.countSuffix,
+                        isLandmark: dir.isTopLandmark,
                         sizePts: sizePts
                     )
                 }
@@ -497,24 +625,25 @@ final class MapLabelsOverlay {
 
         func placeFiles() {
             guard fileFadeOut > 0.02, !sortedFiles.isEmpty else { return }
-            let padX: CGFloat = 7
-            let padY: CGFloat = 3
+            let padX: CGFloat = 9
+            let padY: CGFloat = 5
 
             for fIdx in sortedFiles {
                 if placedFiles >= Self.maxVisibleFiles || nextActive.count >= Self.maxTotalVisibleLabels { break }
                 let file = files[fIdx]
                 let fileScreenW = file.frame.width * safeScale
                 let fileScreenH = file.frame.height * safeScale
-                guard fileScreenW >= 24, fileScreenH >= 14 else { continue }
+                guard fileScreenW >= 26, fileScreenH >= 16 else { continue }
 
-                let alphaIn = 0.55 + 0.45 * Self.smoothstep(fileScreenW, edge0: 24, edge1: 44)
+                let alphaIn = 0.58 + 0.42 * Self.smoothstep(fileScreenW, edge0: 26, edge1: 48)
                 let alpha = alphaIn * fileFadeOut
                 guard alpha > 0.04 else { continue }
 
-                let sizePts = Self.estimateBadgeSize(text: file.displayName, charWidth: Self.fileCharWidth, fontSize: 11.5)
+                let sizePts = Self.estimateFileHeaderSize(text: file.displayName)
+                // Anchor top-flush with the file sheet's top edge so it stays clear of the folder header above
                 let centerWorld = CGPoint(
-                    x: file.frame.minX + (sizePts.width * 0.5 + 2) / safeScale,
-                    y: file.frame.maxY + (sizePts.height * 0.5 + 2) / safeScale
+                    x: file.frame.minX + (sizePts.width * 0.5) / safeScale,
+                    y: file.frame.maxY - (sizePts.height * 0.5) / safeScale
                 )
                 let screenCenter = worldToScreen(centerWorld)
                 let screenRect = CGRect(
@@ -534,16 +663,13 @@ final class MapLabelsOverlay {
                     padY: padY,
                     alpha: alpha,
                     z: 0.05,
-                    renderingOrder: 21
+                    renderingOrder: 21,
+                    hit: .target(.file(path: file.path))
                 ) {
-                    Self.makePillLabel(
+                    Self.makeFileHeaderLabel(
                         text: file.displayName,
-                        font: Self.fileFont,
                         textColor: file.textColor,
-                        fillColor: Self.badgeFill,
-                        borderColor: file.accentColor.withAlphaComponent(0.35),
                         accentColor: file.accentColor,
-                        cornerRadius: 4,
                         sizePts: sizePts
                     )
                 }
@@ -552,11 +678,11 @@ final class MapLabelsOverlay {
 
         func placeSingleSymbol(_ sym: SymbolEntry, fileIndex fIdx: Int, baseAlpha: CGFloat, padX: CGFloat, padY: CGFloat) {
             let charW = sym.isTypeKind ? Self.symbolTypeCharWidth : Self.symbolCharWidth
-            let fontSize: CGFloat = sym.isTypeKind ? 11.5 : 11.0
-            let sizePts = Self.estimateBadgeSize(text: sym.displayName, charWidth: charW, fontSize: fontSize)
+            let fontSize: CGFloat = sym.isTypeKind ? 11.0 : 10.5
+            let sizePts = Self.estimateSymbolBadgeSize(text: sym.displayName, charWidth: charW, fontSize: fontSize)
 
             let centerWorld = CGPoint(
-                x: sym.frame.minX + (sizePts.width * 0.5 + 4) / safeScale,
+                x: sym.frame.minX + (sizePts.width * 0.5 + 5) / safeScale,
                 y: sym.frame.maxY - (sizePts.height * 0.5 + 1) / safeScale
             )
             let screenCenter = worldToScreen(centerWorld)
@@ -577,34 +703,33 @@ final class MapLabelsOverlay {
                 padY: padY,
                 alpha: baseAlpha,
                 z: 0.04,
-                renderingOrder: 20
+                renderingOrder: 20,
+                hit: .target(.symbol(id: sym.id))
             ) {
                 let font = sym.isTypeKind ? Self.symbolTypeFont : Self.symbolFont
-                return Self.makePillLabel(
+                return Self.makeSymbolBadgeLabel(
                     text: sym.displayName,
+                    kindTag: sym.kindTag,
                     font: font,
                     textColor: sym.textColor,
-                    fillColor: Self.badgeFill,
-                    borderColor: sym.kindColor.withAlphaComponent(0.42),
-                    accentColor: sym.kindColor,
-                    cornerRadius: 4,
+                    kindColor: sym.kindColor,
                     sizePts: sizePts
                 )
             }
         }
 
         func placeSymbols() {
-            guard symFadeOut > 0.02, safeScale >= 0.075, !sortedFiles.isEmpty else { return }
-            let scaleAlphaIn = 0.45 + 0.55 * Self.smoothstep(safeScale, edge0: 0.075, edge1: 0.12)
-            let padX: CGFloat = 6
-            let padY: CGFloat = 3
+            guard symFadeOut > 0.02, safeScale >= 0.085, !sortedFiles.isEmpty else { return }
+            let scaleAlphaIn = 0.45 + 0.55 * Self.smoothstep(safeScale, edge0: 0.085, edge1: 0.14)
+            let padX: CGFloat = 8
+            let padY: CGFloat = 5
 
             // Place the focused symbol's declaration badge first so it never loses collision to a neighbor
             if let focus, let focusSym = focus.symbol {
                 let file = files[focus.fileIdx]
                 let fileScreenW = file.frame.width * safeScale
-                if fileScreenW >= 44 && focusSym.frame.maxY >= visibleRect.minY && focusSym.frame.minY <= visibleRect.maxY {
-                    let widthAlphaIn = 0.55 + 0.45 * Self.smoothstep(fileScreenW, edge0: 44, edge1: 68)
+                if fileScreenW >= 48 && focusSym.frame.maxY >= visibleRect.minY && focusSym.frame.minY <= visibleRect.maxY {
+                    let widthAlphaIn = 0.55 + 0.45 * Self.smoothstep(fileScreenW, edge0: 48, edge1: 74)
                     let baseAlpha = scaleAlphaIn * widthAlphaIn * symFadeOut
                     if baseAlpha > 0.04 {
                         placeSingleSymbol(focusSym, fileIndex: focus.fileIdx, baseAlpha: baseAlpha, padX: padX, padY: padY)
@@ -617,9 +742,9 @@ final class MapLabelsOverlay {
                 let file = files[fIdx]
                 guard !file.symbols.isEmpty else { continue }
                 let fileScreenW = file.frame.width * safeScale
-                guard fileScreenW >= 44 else { continue }
+                guard fileScreenW >= 48 else { continue }
 
-                let widthAlphaIn = 0.55 + 0.45 * Self.smoothstep(fileScreenW, edge0: 44, edge1: 68)
+                let widthAlphaIn = 0.55 + 0.45 * Self.smoothstep(fileScreenW, edge0: 48, edge1: 74)
                 let baseAlpha = scaleAlphaIn * widthAlphaIn * symFadeOut
                 guard baseAlpha > 0.04 else { continue }
 
@@ -630,10 +755,12 @@ final class MapLabelsOverlay {
                     if triedInFile >= Self.maxSymbolsPerFile { break }
                     if sym.index == focusSymIdx { continue }
                     guard sym.frame.maxY >= visibleRect.minY && sym.frame.minY <= visibleRect.maxY else { continue }
+                    // At mid-overview zoom, only show meaningful/substantial symbols (types & non-trivial functions)
+                    if !sym.isSubstantial && safeScale < 0.28 { continue }
                     triedInFile += 1
 
                     let symScreenH = sym.frame.height * safeScale
-                    if !sym.isTypeKind && symScreenH < 5.5 && safeScale < 0.24 { continue }
+                    if !sym.isTypeKind && symScreenH < 7.0 && safeScale < 0.26 { continue }
 
                     placeSingleSymbol(sym, fileIndex: fIdx, baseAlpha: baseAlpha, padX: padX, padY: padY)
                 }
@@ -675,7 +802,6 @@ final class MapLabelsOverlay {
     ) -> (fileIdx: Int, symbol: SymbolEntry?)? {
         var focusedFileIdx: Int?
 
-        // 1. Direct containment at camera center
         for fIdx in visibleFileIndices {
             if files[fIdx].frame.contains(center) {
                 focusedFileIdx = fIdx
@@ -683,7 +809,6 @@ final class MapLabelsOverlay {
             }
         }
 
-        // 2. Fallback: nearest visible file intersecting the central focus region
         if focusedFileIdx == nil {
             let focusBand = CGRect(
                 x: center.x - visibleRect.width * 0.25,
@@ -710,7 +835,6 @@ final class MapLabelsOverlay {
         guard let fIdx = focusedFileIdx else { return nil }
         let file = files[fIdx]
 
-        // Pick innermost symbol containing center.y
         var bestSym: SymbolEntry?
         for sym in file.symbols where sym.frame.minY <= center.y && sym.frame.maxY >= center.y {
             if let current = bestSym {
@@ -759,9 +883,11 @@ final class MapLabelsOverlay {
         if let cached = dirSizeCache[dir.index] { return cached }
         let font = dir.isTopLandmark ? Self.dirLandmarkFont : Self.dirFont
         let textSize = (dir.displayName as NSString).size(withAttributes: [.font: font])
+        let countText = " · \(dir.countSuffix)"
+        let countSize = (countText as NSString).size(withAttributes: [.font: Self.dirCountFont])
         let size = CGSize(
-            width: ceil(textSize.width) + Self.dirPadX * 2,
-            height: ceil(textSize.height) + Self.dirPadY * 2
+            width: Self.dirPadLeft + Self.dirIconWidth + 5 + ceil(textSize.width) + ceil(countSize.width) + Self.dirPadRight,
+            height: ceil(max(textSize.height, 12)) + Self.dirPadY * 2
         )
         dirSizeCache[dir.index] = size
         return size
@@ -786,9 +912,15 @@ final class MapLabelsOverlay {
         return size
     }
 
-    private static func estimateBadgeSize(text: String, charWidth: CGFloat, fontSize: CGFloat) -> CGSize {
-        let w = ceil(CGFloat(max(1, text.count)) * charWidth) + badgePadLeft + badgePadRight
-        let h = ceil(fontSize * 1.28) + badgePadY * 2
+    private static func estimateFileHeaderSize(text: String) -> CGSize {
+        let w = ceil(CGFloat(max(1, text.count)) * fileCharWidth) + filePadLeft + filePadRight
+        let h = ceil(11.5 * 1.32) + filePadY * 2
+        return CGSize(width: w, height: h)
+    }
+
+    private static func estimateSymbolBadgeSize(text: String, charWidth: CGFloat, fontSize: CGFloat) -> CGSize {
+        let w = symPadLeft + symChipSize + symChipGap + ceil(CGFloat(max(1, text.count)) * charWidth) + symPadRight
+        let h = max(symChipSize + symPadY * 2, ceil(fontSize * 1.28) + symPadY * 2)
         return CGSize(width: w, height: h)
     }
 
@@ -811,46 +943,156 @@ final class MapLabelsOverlay {
         return CachedLabel(node: node, sizePts: sizePts, bytes: bytes)
     }
 
-    private static func makePillLabel(
+    private static func makeDirectoryLabel(
         text: String,
-        font: NSFont,
-        textColor: NSColor,
-        fillColor: NSColor,
-        borderColor: NSColor,
-        accentColor: NSColor?,
-        cornerRadius: CGFloat,
+        countSuffix: String,
+        isLandmark: Bool,
         sizePts: CGSize
     ) -> CachedLabel {
+        let font = isLandmark ? dirLandmarkFont : dirFont
+        let textColor = isLandmark ? dirLandmarkColor : dirSecondaryColor
+        let fillColor = isLandmark ? dirLandmarkFill : dirSecondaryFill
+        let borderColor = isLandmark ? dirLandmarkBorder : dirSecondaryBorder
+        let radius: CGFloat = isLandmark ? 6.0 : 5.0
+
         let image = renderBitmap(sizePts: sizePts) { ctx in
             let pillRect = CGRect(origin: .zero, size: sizePts).insetBy(dx: 0.75, dy: 0.75)
-            let path = CGPath(roundedRect: pillRect, cornerWidth: cornerRadius, cornerHeight: cornerRadius, transform: nil)
+            let path = CGPath(roundedRect: pillRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
 
             ctx.saveGState()
             ctx.setFillColor(fillColor.cgColor)
             ctx.addPath(path)
             ctx.fillPath()
 
-            if let accentColor {
-                ctx.saveGState()
-                ctx.addPath(path)
-                ctx.clip()
-                ctx.setFillColor(accentColor.cgColor)
-                ctx.fill(CGRect(x: pillRect.minX, y: pillRect.minY, width: 3.0, height: pillRect.height))
-                ctx.restoreGState()
-            }
-
             ctx.setStrokeColor(borderColor.cgColor)
+            ctx.setLineWidth(isLandmark ? 1.15 : 0.9)
+            ctx.addPath(path)
+            ctx.strokePath()
+            ctx.restoreGState()
+
+            // Crisp vector folder icon
+            let iconX = dirPadLeft
+            let iconY = (sizePts.height - 9.5) * 0.5
+            let folderPath = CGMutablePath()
+            folderPath.move(to: CGPoint(x: iconX, y: iconY + 1.5))
+            folderPath.addLine(to: CGPoint(x: iconX + 4.5, y: iconY + 1.5))
+            folderPath.addLine(to: CGPoint(x: iconX + 6.0, y: iconY + 3.0))
+            folderPath.addLine(to: CGPoint(x: iconX + 11.5, y: iconY + 3.0))
+            folderPath.addLine(to: CGPoint(x: iconX + 11.5, y: iconY + 9.5))
+            folderPath.addLine(to: CGPoint(x: iconX, y: iconY + 9.5))
+            folderPath.closeSubpath()
+            ctx.setFillColor(dirIconColor.withAlphaComponent(isLandmark ? 0.95 : 0.72).cgColor)
+            ctx.addPath(folderPath)
+            ctx.fillPath()
+
+            let nsText = text as NSString
+            let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: textColor]
+            let measured = nsText.size(withAttributes: attrs)
+            let textX = dirPadLeft + dirIconWidth + 5
+            let textY = max(0, (sizePts.height - measured.height) * 0.5)
+            nsText.draw(at: NSPoint(x: textX, y: textY), withAttributes: attrs)
+
+            let nsCount = " · \(countSuffix)" as NSString
+            let countAttrs: [NSAttributedString.Key: Any] = [.font: dirCountFont, .foregroundColor: dirCountColor]
+            let countMeasured = nsCount.size(withAttributes: countAttrs)
+            let countY = max(0, (sizePts.height - countMeasured.height) * 0.5 + 0.5)
+            nsCount.draw(at: NSPoint(x: textX + measured.width, y: countY), withAttributes: countAttrs)
+        }
+        return makePlaneLabel(image: image, sizePts: sizePts)
+    }
+
+    private static func makeFileHeaderLabel(
+        text: String,
+        textColor: NSColor,
+        accentColor: NSColor,
+        sizePts: CGSize
+    ) -> CachedLabel {
+        let image = renderBitmap(sizePts: sizePts) { ctx in
+            let rect = CGRect(origin: .zero, size: sizePts).insetBy(dx: 0.75, dy: 0.75)
+            let path = CGPath(roundedRect: rect, cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)
+
+            ctx.saveGState()
+            ctx.setFillColor(fileHeaderFill.cgColor)
+            ctx.addPath(path)
+            ctx.fillPath()
+
+            ctx.saveGState()
+            ctx.addPath(path)
+            ctx.clip()
+            // Left extension accent bar
+            ctx.setFillColor(accentColor.cgColor)
+            ctx.fill(CGRect(x: rect.minX, y: rect.minY, width: 4.0, height: rect.height))
+            // Subtle top sheet-edge highlight
+            ctx.setFillColor(fileHeaderTopHighlight.cgColor)
+            ctx.fill(CGRect(x: rect.minX + 4.0, y: rect.minY, width: max(0, rect.width - 4.0), height: 1.0))
+            ctx.restoreGState()
+
+            ctx.setStrokeColor(accentColor.withAlphaComponent(0.42).cgColor)
             ctx.setLineWidth(0.9)
             ctx.addPath(path)
             ctx.strokePath()
             ctx.restoreGState()
 
             let nsText = text as NSString
+            let attrs: [NSAttributedString.Key: Any] = [.font: fileFont, .foregroundColor: textColor]
+            let measured = nsText.size(withAttributes: attrs)
+            let drawY = max(0, (sizePts.height - measured.height) * 0.5)
+            nsText.draw(at: NSPoint(x: filePadLeft, y: drawY), withAttributes: attrs)
+        }
+        return makePlaneLabel(image: image, sizePts: sizePts)
+    }
+
+    private static func makeSymbolBadgeLabel(
+        text: String,
+        kindTag: String,
+        font: NSFont,
+        textColor: NSColor,
+        kindColor: NSColor,
+        sizePts: CGSize
+    ) -> CachedLabel {
+        let image = renderBitmap(sizePts: sizePts) { ctx in
+            let rect = CGRect(origin: .zero, size: sizePts).insetBy(dx: 0.75, dy: 0.75)
+            let path = CGPath(roundedRect: rect, cornerWidth: 4.0, cornerHeight: 4.0, transform: nil)
+
+            ctx.saveGState()
+            ctx.setFillColor(symbolBadgeFill.cgColor)
+            ctx.addPath(path)
+            ctx.fillPath()
+
+            ctx.setStrokeColor(kindColor.withAlphaComponent(0.38).cgColor)
+            ctx.setLineWidth(0.85)
+            ctx.addPath(path)
+            ctx.strokePath()
+            ctx.restoreGState()
+
+            // Tinted kind-monogram chip
+            let chipY = (sizePts.height - symChipSize) * 0.5
+            let chipRect = CGRect(x: symPadLeft, y: chipY, width: symChipSize, height: symChipSize)
+            let chipPath = CGPath(roundedRect: chipRect, cornerWidth: 3.0, cornerHeight: 3.0, transform: nil)
+            ctx.setFillColor(kindColor.withAlphaComponent(0.24).cgColor)
+            ctx.addPath(chipPath)
+            ctx.fillPath()
+
+            let chipAttrs: [NSAttributedString.Key: Any] = [
+                .font: kindChipFont,
+                .foregroundColor: liftColorForDarkMap(kindColor, towardWhite: 0.35),
+            ]
+            let nsChip = kindTag as NSString
+            let chipMeasured = nsChip.size(withAttributes: chipAttrs)
+            nsChip.draw(
+                at: NSPoint(
+                    x: chipRect.midX - chipMeasured.width * 0.5,
+                    y: chipRect.midY - chipMeasured.height * 0.5
+                ),
+                withAttributes: chipAttrs
+            )
+
+            let nsText = text as NSString
             let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: textColor]
             let measured = nsText.size(withAttributes: attrs)
-            let drawX: CGFloat = accentColor != nil ? badgePadLeft : max(dirPadX * 0.5, (sizePts.width - measured.width) * 0.5)
+            let textX = symPadLeft + symChipSize + symChipGap
             let drawY = max(0, (sizePts.height - measured.height) * 0.5)
-            nsText.draw(at: NSPoint(x: drawX, y: drawY), withAttributes: attrs)
+            nsText.draw(at: NSPoint(x: textX, y: drawY), withAttributes: attrs)
         }
         return makePlaneLabel(image: image, sizePts: sizePts)
     }
@@ -956,6 +1198,19 @@ final class MapLabelsOverlay {
 
     // MARK: - Helpers
 
+    private static func kindMonogram(_ kind: String) -> String {
+        switch kind.lowercased() {
+        case "class": return "C"
+        case "struct": return "S"
+        case "interface", "protocol", "trait": return "I"
+        case "enum": return "E"
+        case "type", "typealias": return "T"
+        case "function", "func": return "ƒ"
+        case "method": return "m"
+        default: return "·"
+        }
+    }
+
     private static func smoothstep(_ x: CGFloat, edge0: CGFloat, edge1: CGFloat) -> CGFloat {
         guard edge1 > edge0 else { return x >= edge1 ? 1 : 0 }
         let t = min(max((x - edge0) / (edge1 - edge0), 0), 1)
@@ -1033,7 +1288,7 @@ final class MapLabelsOverlay {
 
     private static func isTypeKind(_ kind: String) -> Bool {
         switch kind.lowercased() {
-        case "class", "struct", "enum", "protocol", "interface", "trait":
+        case "class", "struct", "enum", "protocol", "interface", "trait", "type", "typealias":
             return true
         default:
             return false

@@ -37,7 +37,7 @@ test("CLI outputs valid AtlasIndex JSON matching Model.swift schema", (t) => {
   });
   const data = JSON.parse(stdout);
 
-  assert.deepEqual(Object.keys(data).sort(), ["calls", "files"]);
+  assert.deepEqual(Object.keys(data).sort(), ["calls", "files", "refs"]);
   assert.equal(data.files.length, 2);
 
   for (const f of data.files) {
@@ -50,6 +50,9 @@ test("CLI outputs valid AtlasIndex JSON matching Model.swift schema", (t) => {
         "id",
         "kind",
         "name",
+        "nameColumn",
+        "nameEndColumn",
+        "nameLine",
         "startLine",
       ]);
       assert.equal(typeof s.id, "string");
@@ -57,7 +60,12 @@ test("CLI outputs valid AtlasIndex JSON matching Model.swift schema", (t) => {
       assert.equal(typeof s.kind, "string");
       assert.equal(typeof s.startLine, "number");
       assert.equal(typeof s.endLine, "number");
+      assert.equal(typeof s.nameLine, "number");
+      assert.equal(typeof s.nameColumn, "number");
+      assert.equal(typeof s.nameEndColumn, "number");
       assert.ok(s.startLine >= 1 && s.endLine >= s.startLine);
+      assert.ok(s.nameLine >= s.startLine && s.nameLine <= s.endLine);
+      assert.ok(s.nameEndColumn > s.nameColumn);
     }
   }
 
@@ -70,6 +78,26 @@ test("CLI outputs valid AtlasIndex JSON matching Model.swift schema", (t) => {
     column: 9,
     endColumn: 10,
   });
+
+  // Refs include both the import specifier (top-level, from: null) and the call site
+  assert.deepEqual(data.refs, [
+    {
+      from: null,
+      to: "src/a.ts#helper",
+      file: "src/b.ts",
+      line: 1,
+      column: 9,
+      endColumn: 15,
+    },
+    {
+      from: "src/b.ts#run",
+      to: "src/a.ts#helper",
+      file: "src/b.ts",
+      line: 3,
+      column: 9,
+      endColumn: 10,
+    },
+  ]);
 });
 
 test("lines are 1-based inclusive and columns are UTF-16 0-based end-exclusive", (t) => {
@@ -109,6 +137,9 @@ test("lines are 1-based inclusive and columns are UTF-16 0-based end-exclusive",
     kind: "function",
     startLine: 2,
     endLine: 4,
+    nameLine: 2,
+    nameColumn: 9,
+    nameEndColumn: 15,
   });
 
   const callerSym = file.symbols.find((s) => s.name === "caller");
@@ -118,6 +149,9 @@ test("lines are 1-based inclusive and columns are UTF-16 0-based end-exclusive",
     kind: "function",
     startLine: 5,
     endLine: 5,
+    nameLine: 5,
+    nameColumn: 9,
+    nameEndColumn: 15,
   });
 
   assert.deepEqual(idx.calls, [
@@ -277,4 +311,283 @@ test("skips deps, generated/minified/declaration files, hidden dirs, and syntax-
     ["src/ok.ts"]
   );
   assert.deepEqual(idx.calls, []);
+  assert.deepEqual(idx.refs, []);
+});
+
+test("exact name spans for variables, params, classes, types, interfaces, enums, methods, and properties; declarations excluded from refs", (t) => {
+  const fix = makeFixture({
+    "decls.ts": [
+      "export type MyType = { a: number };",
+      "export interface MyIface { b: string; }",
+      "export enum Color { Red = 1, Blue }",
+      "const count: number = 0;",
+      "const { a, b: aliased = 1 } = { a: 1, b: 2 };",
+      "export class Box {",
+      "  #secret = 1;",
+      "  static tag = 'box';",
+      "  constructor(public size?: number) {}",
+      "  getArea(scale: number = 1) { return (this.size ?? 0) * scale + this.#secret; }",
+      "}",
+      "export default () => 42;",
+    ].join("\n"),
+  });
+  t.after(() => fix.cleanup());
+
+  const idx = indexDirectory(fix.dir);
+  const file = idx.files[0];
+
+  const byId = new Map(file.symbols.map((s) => [s.id, s]));
+  const expectedKinds = {
+    "decls.ts#MyType": ["type", "MyType"],
+    "decls.ts#MyIface": ["interface", "MyIface"],
+    "decls.ts#Color": ["enum", "Color"],
+    "decls.ts#Color.Red": ["property", "Red"],
+    "decls.ts#Color.Blue": ["property", "Blue"],
+    "decls.ts#count": ["variable", "count"],
+    "decls.ts#a": ["variable", "a"],
+    "decls.ts#aliased": ["variable", "aliased"],
+    "decls.ts#Box": ["class", "Box"],
+    "decls.ts#Box.#secret": ["property", "#secret"],
+    "decls.ts#Box.tag": ["property", "tag"],
+    "decls.ts#Box.constructor": ["method", "constructor"],
+    "decls.ts#Box.size": ["property", "size"],
+    "decls.ts#Box.getArea": ["method", "getArea"],
+    "decls.ts#Box.getArea.scale": ["param", "scale"],
+  };
+
+  for (const [id, [kind, token]] of Object.entries(expectedKinds)) {
+    const sym = byId.get(id);
+    assert.ok(sym, `missing symbol ${id}`);
+    assert.equal(sym.kind, kind, `wrong kind for ${id}`);
+    assert.equal(typeof sym.nameLine, "number");
+    assert.equal(typeof sym.nameColumn, "number");
+    assert.equal(typeof sym.nameEndColumn, "number");
+    const slice = file.lines[sym.nameLine - 1].slice(
+      sym.nameColumn,
+      sym.nameEndColumn
+    );
+    assert.equal(slice, token, `name span mismatch for ${id}`);
+  }
+
+  // Anonymous default export has no name span
+  const anon = byId.get("decls.ts#default");
+  assert.ok(anon);
+  assert.equal(anon.nameLine, undefined);
+  assert.equal(anon.nameColumn, undefined);
+  assert.equal(anon.nameEndColumn, undefined);
+
+  // Declarations themselves must NEVER appear in refs
+  for (const r of idx.refs) {
+    const target = byId.get(r.to);
+    assert.ok(target);
+    const isDeclSpan =
+      r.line === target.nameLine &&
+      r.column === target.nameColumn &&
+      r.endColumn === target.nameEndColumn;
+    assert.equal(isDeclSpan, false, `declaration emitted as ref: ${JSON.stringify(r)}`);
+  }
+
+  // Verify this.size, scale, and this.#secret refs inside Box.getArea
+  const getAreaRefs = idx.refs
+    .filter((r) => r.from === "decls.ts#Box.getArea")
+    .map((r) => `${r.to} @${r.line}:${file.lines[r.line - 1].slice(r.column, r.endColumn)}`);
+  assert.deepEqual(getAreaRefs, [
+    "decls.ts#Box.size @10:size",
+    "decls.ts#Box.getArea.scale @10:scale",
+    "decls.ts#Box.#secret @10:#secret",
+  ]);
+});
+
+test("resolves reads, writes, destructuring writes, callbacks, shorthand objects, and top-level refs", (t) => {
+  const fix = makeFixture({
+    "ops.ts": [
+      "let total = 0;",
+      "let other = 1;",
+      "function onItem(n: number) {",
+      "  total += n;",
+      "  total++;",
+      "  ({ a: total, other } = { a: n, other: total });",
+      "  [total, other] = [other, total];",
+      "  const obj = { total, keep: other };",
+      "  return obj;",
+      "}",
+      "const items = [1, 2, 3];",
+      "items.map(onItem);",
+      "const cb = onItem;",
+      "for (total of items) {}",
+    ].join("\n"),
+  });
+  t.after(() => fix.cleanup());
+
+  const idx = indexDirectory(fix.dir);
+  const file = idx.files[0];
+
+  const refList = idx.refs.map(
+    (r) =>
+      `${r.from ?? "<top>"} -> ${r.to} @L${r.line}:${file.lines[r.line - 1].slice(r.column, r.endColumn)}`
+  );
+
+  // Shorthand `{ total }` emits exactly ONE ref on line 8
+  const line8TotalRefs = idx.refs.filter(
+    (r) => r.line === 8 && r.to === "ops.ts#total"
+  );
+  assert.equal(line8TotalRefs.length, 1);
+
+  assert.deepEqual(refList, [
+    "ops.ts#onItem -> ops.ts#total @L4:total",
+    "ops.ts#onItem -> ops.ts#onItem.n @L4:n",
+    "ops.ts#onItem -> ops.ts#total @L5:total",
+    "ops.ts#onItem -> ops.ts#total @L6:total",
+    "ops.ts#onItem -> ops.ts#other @L6:other",
+    "ops.ts#onItem -> ops.ts#onItem.n @L6:n",
+    "ops.ts#onItem -> ops.ts#total @L6:total",
+    "ops.ts#onItem -> ops.ts#total @L7:total",
+    "ops.ts#onItem -> ops.ts#other @L7:other",
+    "ops.ts#onItem -> ops.ts#other @L7:other",
+    "ops.ts#onItem -> ops.ts#total @L7:total",
+    "ops.ts#onItem -> ops.ts#total @L8:total",
+    "ops.ts#onItem -> ops.ts#other @L8:other",
+    "ops.ts#onItem -> ops.ts#onItem.obj @L9:obj",
+    "<top> -> ops.ts#items @L12:items",
+    "<top> -> ops.ts#onItem @L12:onItem",
+    "<top> -> ops.ts#onItem @L13:onItem",
+    "<top> -> ops.ts#total @L14:total",
+    "<top> -> ops.ts#items @L14:items",
+  ]);
+});
+
+test("resolves value/type imports, re-exports, dual namespaces, enums, and JSX components", (t) => {
+  const fix = makeFixture({
+    "types.ts": [
+      "export interface Config { debug: boolean; }",
+      "export type Item = { id: string };",
+      "export const Item = { make: () => ({ id: '1' }) };",
+      "export enum Mode { Fast, Slow }",
+      "const defVal = 123;",
+      "export default defVal;",
+    ].join("\n"),
+    "reexport.ts": [
+      'export { Item, Mode } from "./types";',
+      'export type { Config } from "./types";',
+    ].join("\n"),
+    "consumer.tsx": [
+      'import def, { Item, Mode, type Config } from "./types";',
+      'import * as T from "./types";',
+      'import { Mode as M } from "./reexport";',
+      "function Button(props: { label: string }) { return <div>{props.label}</div>; }",
+      "export function render(cfg: Config, item: Item): T.Config {",
+      "  const m = Mode.Fast;",
+      "  const m2 = M.Slow;",
+      "  const x = Item.make();",
+      "  const y: typeof def = def;",
+      "  const el = <Button label={item.id} />;",
+      "  return cfg;",
+      "}",
+    ].join("\n"),
+  });
+  t.after(() => fix.cleanup());
+
+  const idx = indexDirectory(fix.dir);
+  const byPath = new Map(idx.files.map((f) => [f.path, f]));
+
+  const consumerRefs = idx.refs
+    .filter((r) => r.file === "consumer.tsx")
+    .map((r) => {
+      const f = byPath.get(r.file);
+      return `${r.from ?? "<top>"} -> ${r.to} @L${r.line}:${f.lines[r.line - 1].slice(r.column, r.endColumn)}`;
+    });
+
+  // Value `Item` resolves to const Item; type `Item` resolves to type Item!
+  assert.ok(consumerRefs.includes("<top> -> types.ts#defVal @L1:def"));
+  assert.ok(consumerRefs.includes("<top> -> types.ts#Config @L1:Config"));
+  assert.ok(consumerRefs.includes("<top> -> types.ts#Mode @L3:Mode"));
+  assert.ok(consumerRefs.includes("consumer.tsx#render -> types.ts#Config @L5:Config"));
+  assert.ok(consumerRefs.includes("consumer.tsx#render -> types.ts#Item @L5:Item"));
+  assert.ok(consumerRefs.includes("consumer.tsx#render -> types.ts#Config @L5:Config"));
+  assert.ok(consumerRefs.includes("consumer.tsx#render -> types.ts#Mode @L6:Mode"));
+  assert.ok(consumerRefs.includes("consumer.tsx#render -> types.ts#Mode.Fast @L6:Fast"));
+  assert.ok(consumerRefs.includes("consumer.tsx#render -> types.ts#Mode @L7:M"));
+  assert.ok(consumerRefs.includes("consumer.tsx#render -> types.ts#Mode.Slow @L7:Slow"));
+  // Item value on line 8 resolves to const Item (Item@3)
+  const constItemSym = byPath
+    .get("types.ts")
+    .symbols.find((s) => s.name === "Item" && s.kind === "variable");
+  assert.ok(constItemSym);
+  assert.ok(consumerRefs.includes(`consumer.tsx#render -> ${constItemSym.id} @L8:Item`));
+  // typeof def and def on line 9 both resolve to types.ts#defVal
+  assert.equal(
+    idx.refs.filter((r) => r.file === "consumer.tsx" && r.line === 9 && r.to === "types.ts#defVal").length,
+    2
+  );
+  // JSX <Button> resolves to Button, <div> does NOT emit any ref
+  assert.ok(consumerRefs.includes("consumer.tsx#render -> consumer.tsx#Button @L10:Button"));
+  assert.equal(
+    idx.refs.some((r) => r.file === "consumer.tsx" && r.line === 4 && byPath.get(r.file).lines[3].slice(r.column, r.endColumn) === "div"),
+    false
+  );
+});
+
+test("shadowing: no false edges to shadowed values, hoisted vars, catch params, loop vars, or generic type params", (t) => {
+  const fix = makeFixture({
+    "outer.ts": [
+      "export const x = 1;",
+      "export const err = 'outer';",
+      "export type T = string;",
+      "export type K = number;",
+      "export type U = boolean;",
+    ].join("\n"),
+    "shadow.ts": [
+      'import { x, err, type T, type K, type U } from "./outer";',
+      "function paramShadow(x: number) { return x; }",
+      "function hoistedVarShadow(cond: boolean) {",
+      "  if (cond) { var x = 2; }",
+      "  return x;",
+      "}",
+      "function catchShadow() {",
+      "  try {} catch (err) { return err; }",
+      "}",
+      "function loopShadow(xs: number[]) {",
+      "  for (const x of xs) { void x; }",
+      "}",
+      "function genericShadow<T>(v: T): T { return v; }",
+      "type Mapped<Obj> = { [K in keyof Obj]: K };",
+      "type Unwrap<V> = V extends Array<infer U> ? U : never;",
+      "function nonRefPositions() {",
+      "  const o = { x: 1 };",
+      "  x: for (;;) { break x; }",
+      "  return o.x;",
+      "}",
+      "function unshadowed(): [T, K, U] { void x; void err; return ['a', 1, true]; }",
+    ].join("\n"),
+  });
+  t.after(() => fix.cleanup());
+
+  const idx = indexDirectory(fix.dir);
+  const refsToOuter = idx.refs.filter(
+    (r) => r.file === "shadow.ts" && r.to.startsWith("outer.ts#")
+  );
+
+  // Only line 1 (imports) and line 21 (unshadowed) should reference outer.ts!
+  const linesReferencingOuter = [...new Set(refsToOuter.map((r) => r.line))].sort(
+    (a, b) => a - b
+  );
+  assert.deepEqual(linesReferencingOuter, [1, 21]);
+
+  // Inside paramShadow, x resolves to param shadow.ts#paramShadow.x
+  const paramShadowRefs = idx.refs.filter(
+    (r) => r.file === "shadow.ts" && r.from === "shadow.ts#paramShadow"
+  );
+  assert.deepEqual(
+    paramShadowRefs.map((r) => r.to),
+    ["shadow.ts#paramShadow.x"]
+  );
+
+  // Inside catchShadow, err resolves to catch param shadow.ts#catchShadow.err
+  const catchShadowRefs = idx.refs.filter(
+    (r) => r.file === "shadow.ts" && r.from === "shadow.ts#catchShadow"
+  );
+  assert.deepEqual(
+    catchShadowRefs.map((r) => r.to),
+    ["shadow.ts#catchShadow.err"]
+  );
 });

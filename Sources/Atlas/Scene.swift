@@ -29,7 +29,9 @@ final class AtlasScene {
     private let fileGrid: SpatialGrid
     private let dirGrid: SpatialGrid
     private let fileIndexByPath: [String: Int]
+    private let symbolIndexByID: [String: (fileIdx: Int, symIdx: Int)]
     private let atlasSymbolPos: [String: CGPoint]
+    private let usesSemanticSpans: Bool
 
     private let symbolGraph: SymbolGraphIndex
     private var cachedNeighborhood: SymbolNeighborhood?
@@ -62,6 +64,7 @@ final class AtlasScene {
     private static let filePadding: CGFloat = CodeLayoutMetrics.filePadding
     private static let codeLeftInset: CGFloat = CodeLayoutMetrics.codeLeftInset
     private static let glyphChunkLines: Int = CodeLayoutMetrics.glyphChunkLines
+    private static let dirHeaderHeight: CGFloat = 46.0
 
     // Semantic zoom thresholds (screen points per world unit)
     private static let symbolScaleThreshold: CGFloat = 0.14
@@ -135,14 +138,16 @@ final class AtlasScene {
         self.fileGrid = atlas.fileGrid
         self.dirGrid = atlas.dirGrid
         self.fileIndexByPath = atlas.fileIndexByPath
+        self.symbolIndexByID = atlas.symbolIndexByID
         self.atlasSymbolPos = atlas.symbolPositions
+        self.usesSemanticSpans = index.refs != nil
 
         // Build persistent GPU geometry for all code strips, backdrops, symbol bars, and call highlights once
-        let dirQuads = atlas.directories.map { ($0.frame, Theme.rgbaFloat(Theme.dirFill)) }
+        let dirQuads = atlas.directories.map { ($0.frame, Theme.rgbaFloat(Theme.dirHeaderFill)) }
         let fileInputs = atlas.files.map { f -> PersistentCodeFileInput in
             let symBars = f.symbols.map { sym -> (CGRect, SIMD4<Float>) in
-                let bar = CGRect(x: f.frame.minX + 2, y: sym.frame.minY, width: 3, height: sym.frame.height)
-                return (bar, Theme.rgbaFloat(sym.color.withAlphaComponent(0.70)))
+                let bar = CGRect(x: f.frame.minX + 3, y: sym.frame.minY, width: 3.5, height: sym.frame.height)
+                return (bar, Theme.rgbaFloat(sym.color.withAlphaComponent(0.72)))
             }
             var callRects: [CGRect] = []
             for calls in f.callsByLine.values {
@@ -158,6 +163,8 @@ final class AtlasScene {
         }
         let persistent = CodeAtlasGeometry.buildPersistentLayers(
             directoryQuads: dirQuads,
+            dirBorder: Theme.rgbaFloat(Theme.dirBorder),
+            dirHeaderHeight: Self.dirHeaderHeight,
             files: fileInputs,
             cardFill: Theme.rgbaFloat(Theme.cardFill),
             cardHeaderFill: Theme.rgbaFloat(Theme.cardHeaderFill),
@@ -247,37 +254,45 @@ final class AtlasScene {
     }
 
     func hitTarget(at world: CGPoint, graphSymbol: String? = nil) -> AtlasHitTarget? {
+        guard world.x.isFinite, world.y.isFinite else { return nil }
         if let graphSymbol {
             guard let id = neighborhood(for: graphSymbol)?.nodeID(at: world) else { return nil }
             return .graphNode(id: id)
         }
+        return resolveAtlasHit(at: world)?.target
+    }
+
+    private func resolveAtlasHit(at world: CGPoint) -> ResolvedAtlasHit? {
+        // 0. Top-most sticky breadcrumb label
+        if let stickyHit = mapLabels?.hitTarget(at: world, stickyOnly: true) {
+            return .hit(stickyHit.target)
+        }
 
         let candidates = fileGrid.query(point: world)
-        guard let fileIdx = candidates.first(where: { files[$0].frame.contains(world) }) else {
-            return nil
-        }
-        let file = files[fileIdx]
+        let containingFileIdx = candidates.first(where: { files[$0].frame.contains(world) })
 
-        // 1. Source call hit testing (UTF-16 column spans on 1-based lines)
-        if !hasUpdated || lastScale >= Self.sourceScaleThreshold {
-            let topOfCode = file.frame.maxY - Self.fileHeaderHeight - Self.filePadding
-            let dy = topOfCode - world.y
-            if dy >= 0 {
-                let line = Int(floor(dy / Self.lineHeight)) + 1
-                if let calls = file.callsByLine[line] {
-                    for call in calls where call.worldRect.contains(world) {
-                        return .callSite(targetID: call.to)
-                    }
-                    // Small horizontal tolerance for comfortable clicking when no exact hit
-                    for call in calls where call.worldRect.insetBy(dx: -2, dy: -1).contains(world) {
-                        return .callSite(targetID: call.to)
-                    }
+        // 1. Source token hit testing (UTF-16 column spans on 1-based lines)
+        if let fileIdx = containingFileIdx, !hasUpdated || lastScale >= Self.sourceScaleThreshold {
+            if usesSemanticSpans {
+                if let tokenHit = semanticTokenHit(at: world, in: files[fileIdx]) {
+                    return tokenHit
                 }
+            } else if let call = callSpan(at: world, in: files[fileIdx]) {
+                return .hit(.callSite(targetID: call.to))
             }
         }
 
-        // 2. Innermost symbol hit testing
-        if !hasUpdated || lastScale >= Self.symbolScaleThreshold {
+        // 2. Clickable map labels (file headers and symbol badges), including outside underlying file
+        if let labelHit = mapLabels?.hitTarget(at: world) {
+            return .hit(labelHit.target)
+        }
+
+        guard let fileIdx = containingFileIdx else { return nil }
+        let file = files[fileIdx]
+
+        // 3. Innermost symbol body hit testing (legacy always at symbol scale; semantic only below source scale)
+        let allowSymbolBodyHit = !usesSemanticSpans || (hasUpdated && lastScale < Self.sourceScaleThreshold)
+        if allowSymbolBodyHit && (!hasUpdated || lastScale >= Self.symbolScaleThreshold) {
             var best: SymbolLayout?
             var bestSpan = Int.max
             for sym in file.symbols where sym.frame.contains(world) {
@@ -288,12 +303,243 @@ final class AtlasScene {
                 }
             }
             if let best {
-                return .symbol(id: best.id)
+                return .hit(.symbol(id: best.id))
             }
         }
 
-        // 3. File card hit
-        return .file(path: file.path)
+        // 4. File card hit
+        return .hit(.file(path: file.path))
+    }
+
+    func hoverInfo(at world: CGPoint, graphSymbol: String? = nil) -> AtlasHoverInfo? {
+        guard world.x.isFinite, world.y.isFinite else { return nil }
+
+        if let graphSymbol {
+            guard let neighborhood = neighborhood(for: graphSymbol),
+                  let id = neighborhood.nodeID(at: world),
+                  let node = neighborhood.nodes.first(where: { $0.id == id }) else {
+                return nil
+            }
+            let roleText: String
+            switch node.role {
+            case .focus: roleText = "focus"
+            case .incoming: roleText = "caller"
+            case .outgoing: roleText = "callee"
+            case .bidirectional: roleText = "mutual"
+            }
+            let hasSource = position(of: id, graphSymbol: nil) != nil
+            let locText: String
+            if let loc = symbolIndexByID[id] {
+                let sym = files[loc.fileIdx].symbols[loc.symIdx]
+                locText = "\(files[loc.fileIdx].path):\(sym.startLine)"
+            } else if let refLoc = symbolGraph.referenceLocation(for: id) {
+                locText = "\(refLoc.file):\(refLoc.line)"
+            } else {
+                locText = node.filePath.isEmpty ? "external" : node.filePath
+            }
+            return AtlasHoverInfo(
+                target: .graphNode(id: id),
+                name: node.name,
+                kind: "\(roleText) · \(node.kind)",
+                location: locText,
+                hint: hasSource ? "Click to open in source" : "External symbol",
+                accentColor: node.kindColor,
+                highlightWorldRect: node.frame,
+                isClickable: hasSource
+            )
+        }
+
+        // Reuse resolveAtlasHit(at:) as the single resolver so hover and click always agree
+        if let resolved = resolveAtlasHit(at: world) {
+            switch resolved {
+            case .semanticDeclaration(let symID, let rect):
+                guard let loc = symbolIndexByID[symID] else { return nil }
+                let file = files[loc.fileIdx]
+                let sym = file.symbols[loc.symIdx]
+                let lineRange = sym.startLine == sym.endLine ? "\(sym.startLine)" : "\(sym.startLine)–\(sym.endLine)"
+                return AtlasHoverInfo(
+                    target: .symbol(id: symID),
+                    name: sym.name,
+                    kind: sym.kind,
+                    location: "\(file.path):\(lineRange)",
+                    hint: "Click to inspect references",
+                    accentColor: sym.color,
+                    highlightWorldRect: rect,
+                    isClickable: true
+                )
+
+            case .semanticReference(let targetID, let rect, let isCall):
+                let rolePrefix = isCall ? "call" : "ref"
+                if let loc = symbolIndexByID[targetID] {
+                    let targetFile = files[loc.fileIdx]
+                    let targetSym = targetFile.symbols[loc.symIdx]
+                    return AtlasHoverInfo(
+                        target: .symbol(id: targetID),
+                        name: targetSym.name,
+                        kind: "\(rolePrefix) · \(targetSym.kind)",
+                        location: "\(targetFile.path):\(targetSym.startLine)",
+                        hint: "Click to inspect references",
+                        accentColor: isCall ? Theme.callUnderline : targetSym.color,
+                        highlightWorldRect: rect,
+                        isClickable: true
+                    )
+                }
+                let fallbackName = targetID.split(separator: "#").last.map(String.init)
+                    ?? targetID.split(separator: ".").last.map(String.init)
+                    ?? targetID
+                let canFocus = symbolGraph.contains(targetID)
+                return AtlasHoverInfo(
+                    target: .symbol(id: targetID),
+                    name: fallbackName,
+                    kind: rolePrefix,
+                    location: targetID,
+                    hint: canFocus ? "Click to inspect references" : "External reference",
+                    accentColor: Theme.callUnderline,
+                    highlightWorldRect: rect,
+                    isClickable: canFocus
+                )
+
+            case .hit(let hit):
+                switch hit {
+                case .callSite(let targetID):
+                    var callRect: CGRect?
+                    if let fIdx = fileGrid.query(point: world).first(where: { files[$0].frame.contains(world) }),
+                       let call = callSpan(at: world, in: files[fIdx]) {
+                        callRect = call.worldRect
+                    }
+                    if let loc = symbolIndexByID[targetID] {
+                        let targetFile = files[loc.fileIdx]
+                        let targetSym = targetFile.symbols[loc.symIdx]
+                        return AtlasHoverInfo(
+                            target: hit,
+                            name: targetSym.name,
+                            kind: "call · \(targetSym.kind)",
+                            location: "\(targetFile.path):\(targetSym.startLine)",
+                            hint: "Click to jump to definition",
+                            accentColor: Theme.callUnderline,
+                            highlightWorldRect: callRect,
+                            isClickable: true
+                        )
+                    }
+                    let fallbackName = targetID.split(separator: "#").last.map(String.init)
+                        ?? targetID.split(separator: ".").last.map(String.init)
+                        ?? targetID
+                    return AtlasHoverInfo(
+                        target: hit,
+                        name: fallbackName,
+                        kind: "call",
+                        location: targetID,
+                        hint: position(of: targetID, graphSymbol: nil) != nil ? "Click to jump to definition" : "External call target",
+                        accentColor: Theme.callUnderline,
+                        highlightWorldRect: callRect,
+                        isClickable: position(of: targetID, graphSymbol: nil) != nil
+                    )
+
+                case .symbol(let id):
+                    if let loc = symbolIndexByID[id] {
+                        let file = files[loc.fileIdx]
+                        let sym = file.symbols[loc.symIdx]
+                        let lineRange = sym.startLine == sym.endLine ? "\(sym.startLine)" : "\(sym.startLine)–\(sym.endLine)"
+                        return AtlasHoverInfo(
+                            target: hit,
+                            name: sym.name,
+                            kind: sym.kind,
+                            location: "\(file.path):\(lineRange)",
+                            hint: usesSemanticSpans ? "Click to inspect references" : "Click to open call graph",
+                            accentColor: sym.color,
+                            highlightWorldRect: sym.frame,
+                            isClickable: true
+                        )
+                    }
+                    return nil
+
+                case .file(let path):
+                    guard let fIdx = fileIndexByPath[path] else { return nil }
+                    let file = files[fIdx]
+                    let symSummary = file.symbols.count == 1 ? "1 symbol" : "\(file.symbols.count) symbols"
+                    return AtlasHoverInfo(
+                        target: hit,
+                        name: file.fileName,
+                        kind: "file",
+                        location: "\(file.path) · \(file.lines.count) lines · \(symSummary)",
+                        hint: "Click to zoom to file",
+                        accentColor: file.accentColor,
+                        highlightWorldRect: file.frame,
+                        isClickable: true
+                    )
+
+                case .graphNode:
+                    return nil
+                }
+            }
+        }
+
+        // Folder label or folder region hover when not over a file/symbol/call target
+        let dirIdx: Int?
+        if let labelDir = mapLabels?.directoryHit(at: world) {
+            dirIdx = labelDir.dirIndex
+        } else {
+            dirIdx = dirGrid.query(point: world).first(where: { directories[$0].frame.contains(world) })
+        }
+        guard let dIdx = dirIdx, directories.indices.contains(dIdx) else { return nil }
+        let dir = directories[dIdx]
+        if directories.count == 1 && dir.name == "." { return nil }
+        let fileWord = dir.fileCount == 1 ? "file" : "files"
+        let symWord = dir.symbolCount == 1 ? "symbol" : "symbols"
+        return AtlasHoverInfo(
+            target: nil,
+            name: dir.name == "." ? "root" : dir.name,
+            kind: "folder",
+            location: "\(dir.fileCount) \(fileWord) · \(dir.symbolCount) \(symWord) · \(dir.totalLines) lines",
+            hint: "Folder region · zoom in to inspect files",
+            accentColor: Theme.dirAccent,
+            highlightWorldRect: dir.frame,
+            isClickable: false
+        )
+    }
+
+    private func semanticTokenHit(at world: CGPoint, in file: FileLayout) -> ResolvedAtlasHit? {
+        let topOfCode = file.frame.maxY - Self.fileHeaderHeight - Self.filePadding
+        let dy = topOfCode - world.y
+        guard dy >= 0 else { return nil }
+        let line = Int(floor(dy / Self.lineHeight)) + 1
+        let decls = file.declsByLine[line]
+        let refs = file.refsByLine[line]
+        let calls = file.callsByLine[line]
+
+        if let decl = decls?.first(where: { $0.worldRect.contains(world) }) {
+            return .semanticDeclaration(symID: decl.symID, rect: decl.worldRect)
+        }
+        if let ref = refs?.first(where: { $0.worldRect.contains(world) }) {
+            return .semanticReference(targetID: ref.to, rect: ref.worldRect, isCall: ref.isCall)
+        }
+        if let call = calls?.first(where: { $0.worldRect.contains(world) }) {
+            return .semanticReference(targetID: call.to, rect: call.worldRect, isCall: true)
+        }
+
+        if let decl = decls?.first(where: { $0.worldRect.insetBy(dx: -2, dy: -1).contains(world) }) {
+            return .semanticDeclaration(symID: decl.symID, rect: decl.worldRect)
+        }
+        if let ref = refs?.first(where: { $0.worldRect.insetBy(dx: -2, dy: -1).contains(world) }) {
+            return .semanticReference(targetID: ref.to, rect: ref.worldRect, isCall: ref.isCall)
+        }
+        if let call = calls?.first(where: { $0.worldRect.insetBy(dx: -2, dy: -1).contains(world) }) {
+            return .semanticReference(targetID: call.to, rect: call.worldRect, isCall: true)
+        }
+
+        return nil
+    }
+
+    private func callSpan(at world: CGPoint, in file: FileLayout) -> CallSpan? {
+        let topOfCode = file.frame.maxY - Self.fileHeaderHeight - Self.filePadding
+        let dy = topOfCode - world.y
+        guard dy >= 0 else { return nil }
+        let line = Int(floor(dy / Self.lineHeight)) + 1
+        guard let calls = file.callsByLine[line] else { return nil }
+        if let exact = calls.first(where: { $0.worldRect.contains(world) }) {
+            return exact
+        }
+        return calls.first(where: { $0.worldRect.insetBy(dx: -2, dy: -1).contains(world) })
     }
 
     func target(at world: CGPoint, graphSymbol: String? = nil) -> String? {
@@ -305,6 +551,10 @@ final class AtlasScene {
             return neighborhood(for: graphSymbol)?.position(of: id)
         } else {
             if let pt = atlasSymbolPos[id] { return pt }
+            if let refLoc = symbolGraph.referenceLocation(for: id),
+               let pt = sourcePosition(filePath: refLoc.file, line: refLoc.line) {
+                return pt
+            }
             if let idx = fileIndexByPath[id] {
                 let f = files[idx].frame
                 let jumpOffset = min(f.height * 0.5, 16 * Self.lineHeight)
@@ -312,6 +562,16 @@ final class AtlasScene {
             }
             return nil
         }
+    }
+
+    func sourcePosition(filePath: String, line: Int) -> CGPoint? {
+        guard let idx = fileIndexByPath[filePath] else { return nil }
+        let file = files[idx]
+        let lineCount = max(1, file.lines.count)
+        let clampedLine = max(1, min(line, lineCount))
+        let topOfCode = file.frame.maxY - Self.fileHeaderHeight - Self.filePadding
+        let lineCenterY = topOfCode - (CGFloat(clampedLine) - 0.5) * Self.lineHeight
+        return CGPoint(x: file.frame.midX, y: lineCenterY)
     }
 
     private func neighborhood(for symbolID: String) -> SymbolNeighborhood? {
@@ -552,6 +812,31 @@ private extension AtlasScene {
         let worldRect: CGRect
     }
 
+    struct DeclarationSpan {
+        let symID: String
+        let worldRect: CGRect
+    }
+
+    struct RefSpan {
+        let to: String
+        let isCall: Bool
+        let worldRect: CGRect
+    }
+
+    enum ResolvedAtlasHit {
+        case hit(AtlasHitTarget)
+        case semanticDeclaration(symID: String, rect: CGRect)
+        case semanticReference(targetID: String, rect: CGRect, isCall: Bool)
+
+        var target: AtlasHitTarget {
+            switch self {
+            case .hit(let target): return target
+            case .semanticDeclaration(let symID, _): return .symbol(id: symID)
+            case .semanticReference(let targetID, _, _): return .symbol(id: targetID)
+            }
+        }
+    }
+
     struct SymbolLayout {
         let id: String
         let name: String
@@ -569,6 +854,8 @@ private extension AtlasScene {
         let lines: [String]
         let symbols: [SymbolLayout]
         let callsByLine: [Int: [CallSpan]]
+        let declsByLine: [Int: [DeclarationSpan]]
+        let refsByLine: [Int: [RefSpan]]
         let frame: CGRect
         let accentColor: NSColor
     }
@@ -576,6 +863,8 @@ private extension AtlasScene {
     struct DirectoryLayout {
         let name: String
         let fileCount: Int
+        let symbolCount: Int
+        let totalLines: Int
         let frame: CGRect
         let headerFrame: CGRect
     }
@@ -682,6 +971,7 @@ private extension AtlasScene {
         let fileGrid: SpatialGrid
         let dirGrid: SpatialGrid
         let fileIndexByPath: [String: Int]
+        let symbolIndexByID: [String: (fileIdx: Int, symIdx: Int)]
         let symbolPositions: [String: CGPoint]
     }
 
@@ -694,6 +984,7 @@ private extension AtlasScene {
                 fileGrid: SpatialGrid(cellSize: 800),
                 dirGrid: SpatialGrid(cellSize: 1200),
                 fileIndexByPath: [:],
+                symbolIndexByID: [:],
                 symbolPositions: [:]
             )
         }
@@ -701,6 +992,13 @@ private extension AtlasScene {
         var callsByFile: [String: [AtlasCall]] = [:]
         for call in index.calls {
             callsByFile[call.file, default: []].append(call)
+        }
+        var refsByFile: [String: [AtlasReference]] = [:]
+        if let refs = index.refs {
+            refsByFile.reserveCapacity(index.files.count)
+            for ref in refs {
+                refsByFile[ref.file, default: []].append(ref)
+            }
         }
 
         // Group files by parent directory
@@ -718,10 +1016,10 @@ private extension AtlasScene {
             let localFiles: [(AtlasFile, CGRect)] // local coords: x >= 0, y <= 0 (top at 0)
         }
 
-        let fileGapX: CGFloat = 14
-        let fileGapY: CGFloat = 16
-        let dirPad: CGFloat = 12
-        let dirHeaderH: CGFloat = 22
+        let fileGapX: CGFloat = 38
+        let fileGapY: CGFloat = 42
+        let dirPad: CGFloat = 34
+        let dirHeaderH: CGFloat = Self.dirHeaderHeight
         let isSingleDir = sortedDirNames.count == 1
 
         var placedDirs: [PlacedDir] = []
@@ -785,8 +1083,8 @@ private extension AtlasScene {
         }
 
         // Pack directories densely using a 2D skyline bin packer (~2.2:1 landscape target)
-        let dirGapX: CGFloat = 32
-        let dirGapY: CGFloat = 32
+        let dirGapX: CGFloat = 96
+        let dirGapY: CGFloat = 96
         let totalArea = placedDirs.reduce(CGFloat(0)) { $0 + ($1.size.width + dirGapX) * ($1.size.height + dirGapY) }
         let maxDirW = placedDirs.map(\.size.width).max() ?? 0
         let targetWidth = max(1400, max(maxDirW + dirGapX, sqrt(totalArea * 2.2)))
@@ -795,6 +1093,7 @@ private extension AtlasScene {
         var finalFiles: [FileLayout] = []
         var finalDirs: [DirectoryLayout] = []
         var fileIndexByPath: [String: Int] = [:]
+        var symbolIndexByID: [String: (fileIdx: Int, symIdx: Int)] = [:]
         var symbolPositions: [String: CGPoint] = [:]
         var fileGrid = SpatialGrid(cellSize: 900)
         var dirGrid = SpatialGrid(cellSize: 1400)
@@ -807,8 +1106,17 @@ private extension AtlasScene {
             let dirRect = CGRect(x: originX, y: originTopY - dir.size.height, width: dir.size.width, height: dir.size.height)
             let headerRect = CGRect(x: originX, y: originTopY - dirHeaderH, width: min(dir.size.width, 760), height: dirHeaderH)
 
+            let dirSymbolCount = dir.localFiles.reduce(0) { $0 + $1.0.symbols.count }
+            let dirTotalLines = dir.localFiles.reduce(0) { $0 + $1.0.lines.count }
             let dirIdx = finalDirs.count
-            finalDirs.append(DirectoryLayout(name: dir.name, fileCount: dir.localFiles.count, frame: dirRect, headerFrame: headerRect))
+            finalDirs.append(DirectoryLayout(
+                name: dir.name,
+                fileCount: dir.localFiles.count,
+                symbolCount: dirSymbolCount,
+                totalLines: dirTotalLines,
+                frame: dirRect,
+                headerFrame: headerRect
+            ))
             dirGrid.insert(index: dirIdx, rect: dirRect)
             bounds = bounds.union(dirRect)
 
@@ -843,25 +1151,60 @@ private extension AtlasScene {
                     )
                 }
 
+                // Declaration name spans indexed by 1-based nameLine
+                var declsMap: [Int: [DeclarationSpan]] = [:]
+                for sym in atlasFile.symbols {
+                    guard let nameLine = sym.nameLine,
+                          let nameCol = sym.nameColumn,
+                          let nameEndCol = sym.nameEndColumn,
+                          nameLine >= 1, nameLine <= lineCount else { continue }
+                    let span = tokenWorldRect(
+                        line: nameLine,
+                        column: nameCol,
+                        endColumn: nameEndCol,
+                        lines: atlasFile.lines,
+                        fileFrame: worldRect,
+                        topOfCode: topOfCode
+                    )
+                    declsMap[nameLine, default: []].append(
+                        DeclarationSpan(symID: sym.id, worldRect: span.rect)
+                    )
+                }
+
                 // Call spans with visual-column-aligned world rects (matching tab expansion)
                 var callsMap: [Int: [CallSpan]] = [:]
                 for call in callsByFile[atlasFile.path] ?? [] {
                     guard call.line >= 1, call.line <= lineCount else { continue }
-                    let lineText = atlasFile.lines.indices.contains(call.line - 1) ? atlasFile.lines[call.line - 1] : ""
-                    let utf16Len = lineText.utf16.count
-                    let col = max(0, min(call.column, utf16Len))
-                    let endCol = max(col + 1, min(max(call.endColumn, col + 1), max(utf16Len, col + 1)))
-                    let visStart = CodeLayoutMetrics.visualColumn(forUtf16Column: col, in: lineText)
-                    let visEnd = max(visStart + 1, CodeLayoutMetrics.visualColumn(forUtf16Column: endCol, in: lineText))
-
-                    let x0 = worldRect.minX + codeLeftInset + CGFloat(visStart) * charWidth
-                    let x1 = min(worldRect.maxX - filePadding, worldRect.minX + codeLeftInset + CGFloat(visEnd) * charWidth)
-                    let yTop = topOfCode - CGFloat(call.line - 1) * lineHeight
-                    let yBot = yTop - lineHeight
-                    let spanRect = CGRect(x: x0, y: yBot, width: max(charWidth, x1 - x0), height: lineHeight)
-
+                    let span = tokenWorldRect(
+                        line: call.line,
+                        column: call.column,
+                        endColumn: call.endColumn,
+                        lines: atlasFile.lines,
+                        fileFrame: worldRect,
+                        topOfCode: topOfCode
+                    )
                     callsMap[call.line, default: []].append(
-                        CallSpan(to: call.to, line: call.line, column: col, endColumn: endCol, worldRect: spanRect)
+                        CallSpan(to: call.to, line: call.line, column: span.col, endColumn: span.endCol, worldRect: span.rect)
+                    )
+                }
+
+                // Reference spans indexed by 1-based line (O(1) lookup per hover/click)
+                var refsMap: [Int: [RefSpan]] = [:]
+                for ref in refsByFile[atlasFile.path] ?? [] {
+                    guard ref.line >= 1, ref.line <= lineCount else { continue }
+                    let span = tokenWorldRect(
+                        line: ref.line,
+                        column: ref.column,
+                        endColumn: ref.endColumn,
+                        lines: atlasFile.lines,
+                        fileFrame: worldRect,
+                        topOfCode: topOfCode
+                    )
+                    let isCall = (callsMap[ref.line] ?? []).contains {
+                        $0.to == ref.to && $0.column < span.endCol && span.col < $0.endColumn
+                    }
+                    refsMap[ref.line, default: []].append(
+                        RefSpan(to: ref.to, isCall: isCall, worldRect: span.rect)
                     )
                 }
 
@@ -874,11 +1217,16 @@ private extension AtlasScene {
                     lines: atlasFile.lines,
                     symbols: symbolLayouts,
                     callsByLine: callsMap,
+                    declsByLine: declsMap,
+                    refsByLine: refsMap,
                     frame: worldRect,
                     accentColor: Theme.fileExtensionColor(atlasFile.path)
                 )
                 finalFiles.append(fileLayout)
                 fileIndexByPath[atlasFile.path] = fileIdx
+                for (sIdx, sym) in symbolLayouts.enumerated() where symbolIndexByID[sym.id] == nil {
+                    symbolIndexByID[sym.id] = (fileIdx, sIdx)
+                }
                 fileGrid.insert(index: fileIdx, rect: worldRect)
             }
         }
@@ -893,8 +1241,31 @@ private extension AtlasScene {
             fileGrid: fileGrid,
             dirGrid: dirGrid,
             fileIndexByPath: fileIndexByPath,
+            symbolIndexByID: symbolIndexByID,
             symbolPositions: symbolPositions
         )
+    }
+
+    static func tokenWorldRect(
+        line: Int,
+        column: Int,
+        endColumn: Int,
+        lines: [String],
+        fileFrame: CGRect,
+        topOfCode: CGFloat
+    ) -> (col: Int, endCol: Int, rect: CGRect) {
+        let lineText = lines.indices.contains(line - 1) ? lines[line - 1] : ""
+        let utf16Len = lineText.utf16.count
+        let col = max(0, min(column, utf16Len))
+        let endCol = max(col + 1, min(max(endColumn, col + 1), max(utf16Len, col + 1)))
+        let visStart = CodeLayoutMetrics.visualColumn(forUtf16Column: col, in: lineText)
+        let visEnd = max(visStart + 1, CodeLayoutMetrics.visualColumn(forUtf16Column: endCol, in: lineText))
+
+        let x0 = fileFrame.minX + codeLeftInset + CGFloat(visStart) * charWidth
+        let x1 = min(fileFrame.maxX - filePadding, fileFrame.minX + codeLeftInset + CGFloat(visEnd) * charWidth)
+        let yTop = topOfCode - CGFloat(line - 1) * lineHeight
+        let yBot = yTop - lineHeight
+        return (col, endCol, CGRect(x: x0, y: yBot, width: max(charWidth, x1 - x0), height: lineHeight))
     }
 }
 
@@ -1014,12 +1385,14 @@ private extension AtlasScene {
 // MARK: - Palette
 
 private enum Theme {
-    static let bg = NSColor(srgbRed: 0.051, green: 0.067, blue: 0.090, alpha: 1.0)
-    static let dirFill = NSColor(srgbRed: 0.075, green: 0.098, blue: 0.137, alpha: 1.0)
+    static let bg = NSColor(srgbRed: 0.043, green: 0.055, blue: 0.076, alpha: 1.0)
+    static let dirHeaderFill = NSColor(srgbRed: 0.082, green: 0.120, blue: 0.180, alpha: 1.0)
+    static let dirBorder = NSColor(srgbRed: 0.24, green: 0.36, blue: 0.52, alpha: 0.92)
+    static let dirAccent = NSColor(srgbRed: 0.44, green: 0.66, blue: 0.94, alpha: 1.0)
     static let dirLabel = NSColor(srgbRed: 0.56, green: 0.65, blue: 0.78, alpha: 1.0)
-    static let cardFill = NSColor(srgbRed: 0.090, green: 0.114, blue: 0.153, alpha: 1.0)
-    static let cardHeaderFill = NSColor(srgbRed: 0.118, green: 0.149, blue: 0.200, alpha: 1.0)
-    static let cardBorder = NSColor(srgbRed: 0.19, green: 0.24, blue: 0.31, alpha: 1.0)
+    static let cardFill = NSColor(srgbRed: 0.092, green: 0.118, blue: 0.160, alpha: 1.0)
+    static let cardHeaderFill = NSColor(srgbRed: 0.128, green: 0.165, blue: 0.224, alpha: 1.0)
+    static let cardBorder = NSColor(srgbRed: 0.22, green: 0.28, blue: 0.37, alpha: 1.0)
 
     static let primaryText = NSColor(srgbRed: 0.92, green: 0.95, blue: 0.98, alpha: 1.0)
     static let mutedText = NSColor(srgbRed: 0.53, green: 0.58, blue: 0.66, alpha: 1.0)
@@ -1102,21 +1475,13 @@ private extension AtlasScene {
         if let existing = mapLabels {
             overlay = existing
         } else {
-            var dirStats: [String: (symbols: Int, lines: Int)] = [:]
-            for f in files {
-                var acc = dirStats[f.directory] ?? (0, 0)
-                acc.symbols += f.symbols.count
-                acc.lines += f.lines.count
-                dirStats[f.directory] = acc
-            }
             let dirInputs = directories.enumerated().map { idx, d in
-                let stats = dirStats[d.name] ?? (0, 0)
-                return MapLabelsOverlay.DirInput(
+                MapLabelsOverlay.DirInput(
                     index: idx,
                     name: d.name,
                     fileCount: d.fileCount,
-                    symbolCount: stats.symbols,
-                    totalLines: stats.lines,
+                    symbolCount: d.symbolCount,
+                    totalLines: d.totalLines,
                     frame: d.frame
                 )
             }
@@ -1125,6 +1490,7 @@ private extension AtlasScene {
                 let symInputs = f.symbols.enumerated().map { sIdx, s in
                     MapLabelsOverlay.SymbolInput(
                         index: sIdx,
+                        id: s.id,
                         name: s.name,
                         kind: s.kind,
                         startLine: s.startLine,

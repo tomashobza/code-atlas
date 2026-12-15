@@ -12,10 +12,10 @@ enum CodeLayoutMetrics {
         return max(size.width, 7.0)
     }()
 
-    static let lineHeight: CGFloat = 14.0
-    static let fileHeaderHeight: CGFloat = 22.0
-    static let filePadding: CGFloat = 6.0
-    static let codeLeftInset: CGFloat = 10.0
+    static let lineHeight: CGFloat = 15.5
+    static let fileHeaderHeight: CGFloat = 28.0
+    static let filePadding: CGFloat = 10.0
+    static let codeLeftInset: CGFloat = 14.0
     static let tabWidth: Int = 2
     static let maxVisualCols: Int = 96
     static let glyphChunkLines: Int = 128
@@ -621,19 +621,21 @@ enum CodeAtlasGeometry {
 
     static func buildPersistentLayers(
         directoryQuads: [(CGRect, SIMD4<Float>)],
+        dirBorder: SIMD4<Float>,
+        dirHeaderHeight: CGFloat,
         files: [PersistentCodeFileInput],
         cardFill: SIMD4<Float>,
         cardHeaderFill: SIMD4<Float>,
         cardBorder: SIMD4<Float>,
         callUnderlineColor: SIMD4<Float>
     ) -> PersistentAtlasLayers {
-        // 1. Backdrop layer: directory panels + file cards + file headers + accent bars + symbol bars
+        // 1. Backdrop layer: outlined directory regions + elevated file sheets + headers + accent/symbol bars
         let backdropMat = makeSolidMaterial()
         var backdropNodes: [SCNNode] = []
         var bgVerts: [ColorVertex] = []
         var bgIndices: [UInt16] = []
-        bgVerts.reserveCapacity(min(maxQuadsPerBatch, directoryQuads.count + files.count * 4) * 4)
-        bgIndices.reserveCapacity(min(maxQuadsPerBatch, directoryQuads.count + files.count * 4) * 6)
+        bgVerts.reserveCapacity(min(maxQuadsPerBatch, directoryQuads.count * 5 + files.count * 8) * 4)
+        bgIndices.reserveCapacity(min(maxQuadsPerBatch, directoryQuads.count * 5 + files.count * 8) * 6)
 
         func flushBackdrop() {
             guard !bgIndices.isEmpty else { return }
@@ -647,12 +649,23 @@ enum CodeAtlasGeometry {
         }
 
         func emitBackdropQuad(_ rect: CGRect, _ color: SIMD4<Float>) {
+            guard rect.width > 0, rect.height > 0 else { return }
             if bgVerts.count / 4 >= maxQuadsPerBatch { flushBackdrop() }
             appendColorQuad(rect: rect, color: srgbToLinear(color), verts: &bgVerts, indices: &bgIndices)
         }
 
-        for (rect, col) in directoryQuads {
-            emitBackdropQuad(rect, col)
+        func emitPerimeter(_ r: CGRect, thickness t: CGFloat, color: SIMD4<Float>) {
+            emitBackdropQuad(CGRect(x: r.minX, y: r.maxY - t, width: r.width, height: t), color)
+            emitBackdropQuad(CGRect(x: r.minX, y: r.minY, width: r.width, height: t), color)
+            emitBackdropQuad(CGRect(x: r.minX, y: r.minY + t, width: t, height: max(0, r.height - t * 2)), color)
+            emitBackdropQuad(CGRect(x: r.maxX - t, y: r.minY + t, width: t, height: max(0, r.height - t * 2)), color)
+        }
+
+        // note: directories draw only a header band + thin perimeter frame to avoid full-region overdraw behind files
+        for (rect, headerFill) in directoryQuads {
+            let hdrH = min(dirHeaderHeight, rect.height)
+            emitBackdropQuad(CGRect(x: rect.minX, y: rect.maxY - hdrH, width: rect.width, height: hdrH), headerFill)
+            emitPerimeter(rect, thickness: 3.0, color: dirBorder)
         }
         for file in files {
             let f = file.frame
@@ -660,11 +673,12 @@ enum CodeAtlasGeometry {
             let headerH = min(CodeLayoutMetrics.fileHeaderHeight, f.height)
             let headerRect = CGRect(x: f.minX, y: f.maxY - headerH, width: f.width, height: headerH)
             emitBackdropQuad(headerRect, cardHeaderFill)
-            // Subtle top accent bar colored by file extension
-            let accentRect = CGRect(x: f.minX, y: f.maxY - headerH, width: 3.5, height: headerH)
+            // Left extension-colored accent bar on the file sheet header
+            let accentRect = CGRect(x: f.minX, y: f.maxY - headerH, width: 4.0, height: headerH)
             emitBackdropQuad(accentRect, file.accentColor)
-            // Thin top hairline border
-            emitBackdropQuad(CGRect(x: f.minX, y: f.maxY - 1.0, width: f.width, height: 1.0), cardBorder)
+            // Crisp perimeter border around file sheet + subtle header divider
+            emitPerimeter(f, thickness: 1.0, color: cardBorder)
+            emitBackdropQuad(CGRect(x: f.minX + 1.0, y: f.maxY - headerH, width: max(0, f.width - 2.0), height: 1.0), cardBorder)
             for (symRect, symColor) in file.symbolBars {
                 emitBackdropQuad(symRect, symColor)
             }
@@ -720,7 +734,7 @@ enum CodeAtlasGeometry {
 
         let charW = Float(CodeLayoutMetrics.charWidth)
         let lineH = Float(CodeLayoutMetrics.lineHeight)
-        let stripH = lineH * 0.54
+        let stripH = lineH * 0.48
         let stripInsetY = (lineH - stripH) * 0.5
         let maxCols = CodeLayoutMetrics.maxVisualCols
         var spans: [CodeStripSpan] = []

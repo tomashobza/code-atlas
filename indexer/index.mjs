@@ -47,6 +47,8 @@ const TYPE_ONLY_KEYS = new Set([
   "superTypeArguments",
 ]);
 
+const CALLABLE_KINDS = new Set(["function", "method", "class"]);
+
 function isSkippedFile(name) {
   if (SKIP_FILE_RE.test(name)) return true;
   return !SUPPORTED_EXTS.has(path.extname(name).toLowerCase());
@@ -114,6 +116,22 @@ function buildLineIndex(source) {
   return { lines, lineRange, tokenSpan };
 }
 
+function nameTokenSpan(node, source, tokenSpan) {
+  if (!node) return null;
+  if (node.type === "Identifier") {
+    // note: oxc-parser extends binding Identifier.end across optional `?` and `: Type`
+    const start = node.start;
+    const end = source.startsWith(node.name, start)
+      ? start + node.name.length
+      : node.end;
+    return tokenSpan(start, end);
+  }
+  if (node.type === "PrivateIdentifier" || node.type === "JSXIdentifier") {
+    return tokenSpan(node.start, node.end);
+  }
+  return null;
+}
+
 function parseSource(relPath, source) {
   let res = parseSync(relPath, source);
   if (res.errors.length > 0) {
@@ -134,7 +152,8 @@ function unwrapExpr(node) {
       cur.type === "TSAsExpression" ||
       cur.type === "TSSatisfiesExpression" ||
       cur.type === "TSNonNullExpression" ||
-      cur.type === "TSTypeAssertion")
+      cur.type === "TSTypeAssertion" ||
+      cur.type === "TSInstantiationExpression")
   ) {
     cur = cur.expression;
   }
@@ -188,35 +207,41 @@ function resolveRelativeSpecifier(fromFile, specifier, fileSet) {
   return null;
 }
 
-function collectPatternNames(pattern, out) {
+function collectPatternIdentifiers(pattern, out) {
   if (!pattern) return;
   switch (pattern.type) {
+    case "TSParameterProperty":
+      collectPatternIdentifiers(pattern.parameter, out);
+      break;
     case "Identifier":
-      out.push(pattern.name);
+      out.push(pattern);
       break;
     case "AssignmentPattern":
-      collectPatternNames(pattern.left, out);
+      collectPatternIdentifiers(pattern.left, out);
       break;
     case "RestElement":
-      collectPatternNames(pattern.argument, out);
+      collectPatternIdentifiers(pattern.argument, out);
       break;
     case "ArrayPattern":
-      for (const el of pattern.elements) collectPatternNames(el, out);
+      for (const el of pattern.elements) collectPatternIdentifiers(el, out);
       break;
     case "ObjectPattern":
       for (const prop of pattern.properties) {
-        if (prop.type === "RestElement") collectPatternNames(prop.argument, out);
-        else collectPatternNames(prop.value, out);
+        if (prop.type === "RestElement") {
+          collectPatternIdentifiers(prop.argument, out);
+        } else {
+          collectPatternIdentifiers(prop.value, out);
+        }
       }
       break;
   }
 }
 
-function walkAstChildren(node, visit) {
+function walkAstChildren(node, visit, skipTypeKeys = true) {
   const keys = visitorKeys[node.type];
   if (!keys) return;
   for (const key of keys) {
-    if (TYPE_ONLY_KEYS.has(key)) continue;
+    if (skipTypeKeys && TYPE_ONLY_KEYS.has(key)) continue;
     const child = node[key];
     if (!child) continue;
     if (Array.isArray(child)) {
@@ -229,15 +254,16 @@ function walkAstChildren(node, visit) {
   }
 }
 
-function collectFileSymbols(relPath, program, lineRange) {
+function collectFileSymbols(relPath, source, program, lineRange, tokenSpan) {
   const symbols = [];
   const usedIds = new Set();
   const nodeToSymbol = new WeakMap();
-  const topLevelSymbols = new Map();
+  const topLevelValues = new Map();
+  const topLevelTypes = new Map();
   const classMembers = new Map();
   let defaultExportSymbolId = null;
 
-  function allocSymbol(baseId, name, kind, start, end) {
+  function allocSymbol(baseId, name, kind, start, end, nameNode) {
     const { startLine, endLine } = lineRange(start, end);
     let id = baseId;
     if (usedIds.has(id)) {
@@ -249,8 +275,85 @@ function collectFileSymbols(relPath, program, lineRange) {
     }
     usedIds.add(id);
     const sym = { id, name, kind, startLine, endLine };
+    const span = nameTokenSpan(nameNode, source, tokenSpan);
+    if (span) {
+      sym.nameLine = span.line;
+      sym.nameColumn = span.column;
+      sym.nameEndColumn = span.endColumn;
+    }
     symbols.push(sym);
     return sym;
+  }
+
+  function collectParams(fnNode, parentId, ctorClassInfo) {
+    for (const param of fnNode.params ?? []) {
+      if (param.type === "TSParameterProperty" && ctorClassInfo) {
+        const ids = [];
+        collectPatternIdentifiers(param.parameter, ids);
+        for (const idNode of ids) {
+          const sym = allocSymbol(
+            `${ctorClassInfo.classSym.id}.${idNode.name}`,
+            `${ctorClassInfo.classSym.name}.${idNode.name}`,
+            "property",
+            param.start,
+            param.end,
+            idNode
+          );
+          nodeToSymbol.set(idNode, sym);
+          if (!ctorClassInfo.members.instance.has(idNode.name)) {
+            ctorClassInfo.members.instance.set(idNode.name, sym.id);
+          }
+        }
+      } else {
+        const ids = [];
+        collectPatternIdentifiers(param, ids);
+        for (const idNode of ids) {
+          const baseId = parentId
+            ? `${parentId}.${idNode.name}`
+            : `${relPath}#${idNode.name}`;
+          const sym = allocSymbol(
+            baseId,
+            idNode.name,
+            "param",
+            idNode.start,
+            idNode.end,
+            idNode
+          );
+          nodeToSymbol.set(idNode, sym);
+        }
+      }
+      // Walk default value initializers / computed keys for nested declarations
+      walkPatternDefaults(param, parentId);
+    }
+  }
+
+  function walkPatternDefaults(pattern, parentId) {
+    if (!pattern) return;
+    switch (pattern.type) {
+      case "TSParameterProperty":
+        walkPatternDefaults(pattern.parameter, parentId);
+        break;
+      case "AssignmentPattern":
+        walkPatternDefaults(pattern.left, parentId);
+        visit(pattern.right, parentId, false);
+        break;
+      case "RestElement":
+        walkPatternDefaults(pattern.argument, parentId);
+        break;
+      case "ArrayPattern":
+        for (const el of pattern.elements) walkPatternDefaults(el, parentId);
+        break;
+      case "ObjectPattern":
+        for (const prop of pattern.properties) {
+          if (prop.type === "RestElement") {
+            walkPatternDefaults(prop.argument, parentId);
+          } else {
+            if (prop.computed) visit(prop.key, parentId, false);
+            walkPatternDefaults(prop.value, parentId);
+          }
+        }
+        break;
+    }
   }
 
   function visit(node, parentId, isTopLevel) {
@@ -267,19 +370,41 @@ function collectFileSymbols(relPath, program, lineRange) {
       if (decl.type === "FunctionDeclaration") {
         const name = decl.id?.name ?? "default";
         const baseId = `${relPath}#${name}`;
-        const sym = allocSymbol(baseId, name, "function", decl.start, decl.end);
+        const sym = allocSymbol(
+          baseId,
+          name,
+          "function",
+          decl.start,
+          decl.end,
+          decl.id ?? null
+        );
         nodeToSymbol.set(decl, sym);
-        if (decl.id?.name) topLevelSymbols.set(decl.id.name, sym.id);
+        if (decl.id?.name) {
+          nodeToSymbol.set(decl.id, sym);
+          topLevelValues.set(decl.id.name, sym.id);
+        }
         defaultExportSymbolId = sym.id;
-        walkAstChildren(decl, (c) => visit(c, sym.id, false));
+        collectParams(decl, sym.id, null);
+        if (decl.body) visit(decl.body, sym.id, false);
         return;
       }
       if (decl.type === "ClassDeclaration") {
         const name = decl.id?.name ?? "default";
         const baseId = `${relPath}#${name}`;
-        const sym = allocSymbol(baseId, name, "class", decl.start, decl.end);
+        const sym = allocSymbol(
+          baseId,
+          name,
+          "class",
+          decl.start,
+          decl.end,
+          decl.id ?? null
+        );
         nodeToSymbol.set(decl, sym);
-        if (decl.id?.name) topLevelSymbols.set(decl.id.name, sym.id);
+        if (decl.id?.name) {
+          nodeToSymbol.set(decl.id, sym);
+          topLevelValues.set(decl.id.name, sym.id);
+          topLevelTypes.set(decl.id.name, sym.id);
+        }
         defaultExportSymbolId = sym.id;
         collectClassBody(decl, sym);
         return;
@@ -288,10 +413,37 @@ function collectFileSymbols(relPath, program, lineRange) {
         const fn = unwrapExpr(decl);
         const name = fn.id?.name ?? "default";
         const baseId = `${relPath}#${name}`;
-        const sym = allocSymbol(baseId, name, "function", decl.start, decl.end);
+        const sym = allocSymbol(
+          baseId,
+          name,
+          "function",
+          decl.start,
+          decl.end,
+          fn.id ?? null
+        );
         nodeToSymbol.set(fn, sym);
+        if (fn.id) nodeToSymbol.set(fn.id, sym);
         defaultExportSymbolId = sym.id;
-        walkAstChildren(fn, (c) => visit(c, sym.id, false));
+        collectParams(fn, sym.id, null);
+        if (fn.body) visit(fn.body, sym.id, false);
+        return;
+      }
+      if (unwrapExpr(decl)?.type === "ClassExpression") {
+        const cls = unwrapExpr(decl);
+        const name = cls.id?.name ?? "default";
+        const baseId = `${relPath}#${name}`;
+        const sym = allocSymbol(
+          baseId,
+          name,
+          "class",
+          decl.start,
+          decl.end,
+          cls.id ?? null
+        );
+        nodeToSymbol.set(cls, sym);
+        if (cls.id) nodeToSymbol.set(cls.id, sym);
+        defaultExportSymbolId = sym.id;
+        collectClassBody(cls, sym);
         return;
       }
       walkAstChildren(node, (c) => visit(c, parentId, false));
@@ -302,14 +454,33 @@ function collectFileSymbols(relPath, program, lineRange) {
       if (!node.body) return;
       const name = node.id?.name;
       if (!name) {
-        walkAstChildren(node, (c) => visit(c, parentId, false));
+        collectParams(node, parentId, null);
+        visit(node.body, parentId, false);
         return;
       }
       const baseId = parentId ? `${parentId}.${name}` : `${relPath}#${name}`;
-      const sym = allocSymbol(baseId, name, "function", node.start, node.end);
+      const sym = allocSymbol(
+        baseId,
+        name,
+        "function",
+        node.start,
+        node.end,
+        node.id
+      );
       nodeToSymbol.set(node, sym);
-      if (isTopLevel) topLevelSymbols.set(name, sym.id);
-      walkAstChildren(node, (c) => visit(c, sym.id, false));
+      nodeToSymbol.set(node.id, sym);
+      if (isTopLevel) topLevelValues.set(name, sym.id);
+      collectParams(node, sym.id, null);
+      visit(node.body, sym.id, false);
+      return;
+    }
+
+    if (
+      node.type === "FunctionExpression" ||
+      node.type === "ArrowFunctionExpression"
+    ) {
+      collectParams(node, parentId, null);
+      if (node.body) visit(node.body, parentId, false);
       return;
     }
 
@@ -320,10 +491,99 @@ function collectFileSymbols(relPath, program, lineRange) {
         return;
       }
       const baseId = parentId ? `${parentId}.${name}` : `${relPath}#${name}`;
-      const sym = allocSymbol(baseId, name, "class", node.start, node.end);
+      const sym = allocSymbol(
+        baseId,
+        name,
+        "class",
+        node.start,
+        node.end,
+        node.id
+      );
       nodeToSymbol.set(node, sym);
-      if (isTopLevel) topLevelSymbols.set(name, sym.id);
+      nodeToSymbol.set(node.id, sym);
+      if (isTopLevel) {
+        topLevelValues.set(name, sym.id);
+        topLevelTypes.set(name, sym.id);
+      }
       collectClassBody(node, sym);
+      return;
+    }
+
+    if (node.type === "TSTypeAliasDeclaration") {
+      const name = node.id?.name;
+      if (name) {
+        const baseId = parentId ? `${parentId}.${name}` : `${relPath}#${name}`;
+        const sym = allocSymbol(
+          baseId,
+          name,
+          "type",
+          node.start,
+          node.end,
+          node.id
+        );
+        nodeToSymbol.set(node, sym);
+        nodeToSymbol.set(node.id, sym);
+        if (isTopLevel) topLevelTypes.set(name, sym.id);
+      }
+      return;
+    }
+
+    if (node.type === "TSInterfaceDeclaration") {
+      const name = node.id?.name;
+      if (name) {
+        const baseId = parentId ? `${parentId}.${name}` : `${relPath}#${name}`;
+        const sym = allocSymbol(
+          baseId,
+          name,
+          "interface",
+          node.start,
+          node.end,
+          node.id
+        );
+        nodeToSymbol.set(node, sym);
+        nodeToSymbol.set(node.id, sym);
+        if (isTopLevel) topLevelTypes.set(name, sym.id);
+      }
+      return;
+    }
+
+    if (node.type === "TSEnumDeclaration") {
+      const name = node.id?.name;
+      if (name) {
+        const baseId = parentId ? `${parentId}.${name}` : `${relPath}#${name}`;
+        const sym = allocSymbol(
+          baseId,
+          name,
+          "enum",
+          node.start,
+          node.end,
+          node.id
+        );
+        nodeToSymbol.set(node, sym);
+        nodeToSymbol.set(node.id, sym);
+        if (isTopLevel) {
+          topLevelValues.set(name, sym.id);
+          topLevelTypes.set(name, sym.id);
+        }
+        const members = { instance: new Map(), static: new Map() };
+        classMembers.set(sym.id, members);
+        for (const member of node.body?.members ?? []) {
+          if (member.id?.type === "Identifier") {
+            const mName = member.id.name;
+            const mSym = allocSymbol(
+              `${sym.id}.${mName}`,
+              `${sym.name}.${mName}`,
+              "property",
+              member.start,
+              member.end,
+              member.id
+            );
+            nodeToSymbol.set(member, mSym);
+            nodeToSymbol.set(member.id, mSym);
+            members.static.set(mName, mSym.id);
+          }
+        }
+      }
       return;
     }
 
@@ -339,16 +599,93 @@ function collectFileSymbols(relPath, program, lineRange) {
             name,
             "function",
             spanNode.start,
-            spanNode.end
+            spanNode.end,
+            decl.id
           );
           nodeToSymbol.set(decl, sym);
           nodeToSymbol.set(fn, sym);
-          if (isTopLevel) topLevelSymbols.set(name, sym.id);
-          walkAstChildren(fn, (c) => visit(c, sym.id, false));
+          nodeToSymbol.set(decl.id, sym);
+          if (isTopLevel) topLevelValues.set(name, sym.id);
+          collectParams(fn, sym.id, null);
+          if (fn.body) visit(fn.body, sym.id, false);
+        } else if (
+          decl.id?.type === "Identifier" &&
+          unwrapExpr(decl.init)?.type === "ClassExpression"
+        ) {
+          const cls = unwrapExpr(decl.init);
+          const name = decl.id.name;
+          const baseId = parentId ? `${parentId}.${name}` : `${relPath}#${name}`;
+          const spanNode = node.declarations.length === 1 ? node : decl;
+          const sym = allocSymbol(
+            baseId,
+            name,
+            "class",
+            spanNode.start,
+            spanNode.end,
+            decl.id
+          );
+          nodeToSymbol.set(decl, sym);
+          nodeToSymbol.set(cls, sym);
+          nodeToSymbol.set(decl.id, sym);
+          if (isTopLevel) {
+            topLevelValues.set(name, sym.id);
+            topLevelTypes.set(name, sym.id);
+          }
+          collectClassBody(cls, sym);
         } else {
-          walkAstChildren(decl, (c) => visit(c, parentId, false));
+          const ids = [];
+          collectPatternIdentifiers(decl.id, ids);
+          const singleDirectId = decl.id?.type === "Identifier";
+          for (const idNode of ids) {
+            const name = idNode.name;
+            const baseId = parentId
+              ? `${parentId}.${name}`
+              : `${relPath}#${name}`;
+            const spanNode = singleDirectId
+              ? node.declarations.length === 1
+                ? node
+                : decl
+              : idNode;
+            const sym = allocSymbol(
+              baseId,
+              name,
+              "variable",
+              spanNode.start,
+              spanNode.end,
+              idNode
+            );
+            nodeToSymbol.set(idNode, sym);
+            if (singleDirectId) nodeToSymbol.set(decl, sym);
+            if (isTopLevel) topLevelValues.set(name, sym.id);
+          }
+          walkPatternDefaults(decl.id, parentId);
+          if (decl.init) visit(decl.init, parentId, false);
         }
       }
+      return;
+    }
+
+    if (node.type === "CatchClause") {
+      if (node.param) {
+        const ids = [];
+        collectPatternIdentifiers(node.param, ids);
+        for (const idNode of ids) {
+          const baseId = parentId
+            ? `${parentId}.${idNode.name}`
+            : `${relPath}#${idNode.name}`;
+          const sym = allocSymbol(
+            baseId,
+            idNode.name,
+            "param",
+            idNode.start,
+            idNode.end,
+            idNode
+          );
+          nodeToSymbol.set(idNode, sym);
+        }
+        walkPatternDefaults(node.param, parentId);
+      }
+      if (node.body) visit(node.body, parentId, false);
       return;
     }
 
@@ -368,29 +705,57 @@ function collectFileSymbols(relPath, program, lineRange) {
             `${classSym.name}.${keyName}`,
             "method",
             item.start,
-            item.end
+            item.end,
+            item.key
           );
           nodeToSymbol.set(item, sym);
           nodeToSymbol.set(item.value, sym);
-          (item.static ? members.static : members.instance).set(keyName, sym.id);
-          walkAstChildren(item.value, (c) => visit(c, sym.id, false));
+          const targetMap = item.static ? members.static : members.instance;
+          if (!targetMap.has(keyName)) targetMap.set(keyName, sym.id);
+          collectParams(
+            item.value,
+            sym.id,
+            item.kind === "constructor" ? { classSym, members } : null
+          );
+          if (item.value.body) visit(item.value.body, sym.id, false);
           continue;
         }
-      } else if (item.type === "PropertyDefinition" && isFunctionExpr(item.value)) {
+      } else if (
+        item.type === "PropertyDefinition" ||
+        item.type === "AccessorProperty"
+      ) {
         const keyName = getPropertyKeyName(item);
         if (keyName) {
-          const fn = unwrapExpr(item.value);
+          if (item.type === "PropertyDefinition" && isFunctionExpr(item.value)) {
+            const fn = unwrapExpr(item.value);
+            const sym = allocSymbol(
+              `${classSym.id}.${keyName}`,
+              `${classSym.name}.${keyName}`,
+              "method",
+              item.start,
+              item.end,
+              item.key
+            );
+            nodeToSymbol.set(item, sym);
+            nodeToSymbol.set(fn, sym);
+            const targetMap = item.static ? members.static : members.instance;
+            if (!targetMap.has(keyName)) targetMap.set(keyName, sym.id);
+            collectParams(fn, sym.id, null);
+            if (fn.body) visit(fn.body, sym.id, false);
+            continue;
+          }
           const sym = allocSymbol(
             `${classSym.id}.${keyName}`,
             `${classSym.name}.${keyName}`,
-            "method",
+            "property",
             item.start,
-            item.end
+            item.end,
+            item.key
           );
           nodeToSymbol.set(item, sym);
-          nodeToSymbol.set(fn, sym);
-          (item.static ? members.static : members.instance).set(keyName, sym.id);
-          walkAstChildren(fn, (c) => visit(c, sym.id, false));
+          const targetMap = item.static ? members.static : members.instance;
+          if (!targetMap.has(keyName)) targetMap.set(keyName, sym.id);
+          if (item.value) visit(item.value, sym.id, false);
           continue;
         }
       }
@@ -406,13 +771,16 @@ function collectFileSymbols(relPath, program, lineRange) {
     (a, b) =>
       a.startLine - b.startLine ||
       a.endLine - b.endLine ||
+      (a.nameLine ?? 0) - (b.nameLine ?? 0) ||
+      (a.nameColumn ?? 0) - (b.nameColumn ?? 0) ||
       (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
   );
 
   return {
     symbols,
     nodeToSymbol,
-    topLevelSymbols,
+    topLevelValues,
+    topLevelTypes,
     classMembers,
     defaultExportSymbolId,
   };
@@ -423,6 +791,34 @@ function extractModuleInfo(relPath, mod, fileSet, defaultExportSymbolId) {
   const rawExports = new Map();
   const starReexports = [];
 
+  function setImportSlot(localName, binding, isType) {
+    let slot = importBindings.get(localName);
+    if (!slot) {
+      slot = { value: null, type: null };
+      importBindings.set(localName, slot);
+    }
+    if (isType) {
+      slot.type = binding;
+    } else {
+      slot.value = binding;
+      if (!slot.type) slot.type = binding;
+    }
+  }
+
+  function setExportSlot(exportName, entry, isType) {
+    let slot = rawExports.get(exportName);
+    if (!slot) {
+      slot = { value: null, type: null };
+      rawExports.set(exportName, slot);
+    }
+    if (isType) {
+      slot.type = entry;
+    } else {
+      slot.value = entry;
+      if (!slot.type) slot.type = entry;
+    }
+  }
+
   for (const imp of mod?.staticImports ?? []) {
     const targetFile = resolveRelativeSpecifier(
       relPath,
@@ -431,33 +827,43 @@ function extractModuleInfo(relPath, mod, fileSet, defaultExportSymbolId) {
     );
     if (!targetFile) continue;
     for (const entry of imp.entries) {
-      if (entry.isType) continue;
       const localName = entry.localName?.value;
       if (!localName) continue;
       if (entry.importName.kind === "Name" && entry.importName.name) {
-        importBindings.set(localName, {
-          kind: "import",
-          targetFile,
-          exportName: entry.importName.name,
-        });
+        setImportSlot(
+          localName,
+          {
+            kind: "import",
+            targetFile,
+            exportName: entry.importName.name,
+          },
+          !!entry.isType
+        );
       } else if (entry.importName.kind === "Default") {
-        importBindings.set(localName, {
-          kind: "import",
-          targetFile,
-          exportName: "default",
-        });
+        setImportSlot(
+          localName,
+          {
+            kind: "import",
+            targetFile,
+            exportName: "default",
+          },
+          !!entry.isType
+        );
       } else if (entry.importName.kind === "NamespaceObject") {
-        importBindings.set(localName, {
-          kind: "namespace",
-          targetFile,
-        });
+        setImportSlot(
+          localName,
+          {
+            kind: "namespace",
+            targetFile,
+          },
+          !!entry.isType
+        );
       }
     }
   }
 
   for (const exp of mod?.staticExports ?? []) {
     for (const entry of exp.entries) {
-      if (entry.isType) continue;
       if (entry.moduleRequest) {
         const targetFile = resolveRelativeSpecifier(
           relPath,
@@ -469,20 +875,28 @@ function extractModuleInfo(relPath, mod, fileSet, defaultExportSymbolId) {
           entry.importName.kind === "AllButDefault" &&
           entry.exportName.kind === "None"
         ) {
-          starReexports.push(targetFile);
+          starReexports.push({ targetFile, isType: !!entry.isType });
         } else if (entry.exportName.kind === "Name" && entry.exportName.name) {
           if (entry.importName.kind === "Name" && entry.importName.name) {
-            rawExports.set(entry.exportName.name, {
-              kind: "reexport",
-              targetFile,
-              importName: entry.importName.name,
-            });
+            setExportSlot(
+              entry.exportName.name,
+              {
+                kind: "reexport",
+                targetFile,
+                importName: entry.importName.name,
+              },
+              !!entry.isType
+            );
           } else if (entry.importName.kind === "Default") {
-            rawExports.set(entry.exportName.name, {
-              kind: "reexport",
-              targetFile,
-              importName: "default",
-            });
+            setExportSlot(
+              entry.exportName.name,
+              {
+                kind: "reexport",
+                targetFile,
+                importName: "default",
+              },
+              !!entry.isType
+            );
           }
         }
       } else {
@@ -493,16 +907,28 @@ function extractModuleInfo(relPath, mod, fileSet, defaultExportSymbolId) {
               ? entry.exportName.name
               : null;
         if (!exportName) continue;
-        if (entry.localName.kind === "Name" && entry.localName.name) {
-          rawExports.set(exportName, {
-            kind: "local",
-            localName: entry.localName.name,
-          });
+        if (
+          (entry.localName.kind === "Name" ||
+            entry.localName.kind === "Default") &&
+          entry.localName.name
+        ) {
+          setExportSlot(
+            exportName,
+            {
+              kind: "local",
+              localName: entry.localName.name,
+            },
+            !!entry.isType
+          );
         } else if (exportName === "default" && defaultExportSymbolId) {
-          rawExports.set("default", {
-            kind: "symbol",
-            symbolId: defaultExportSymbolId,
-          });
+          setExportSlot(
+            "default",
+            {
+              kind: "symbol",
+              symbolId: defaultExportSymbolId,
+            },
+            !!entry.isType
+          );
         }
       }
     }
@@ -518,6 +944,7 @@ export function indexDirectory(rootDir) {
 
   const fileDataMap = new Map();
   const allClassMembers = new Map();
+  const allSymbolKinds = new Map();
 
   for (const relPath of relPaths) {
     const absPath = path.join(absRoot, relPath);
@@ -532,7 +959,13 @@ export function indexDirectory(rootDir) {
     if (parsed.errors.length > 0) continue;
 
     const { lines, lineRange, tokenSpan } = buildLineIndex(source);
-    const symInfo = collectFileSymbols(relPath, parsed.program, lineRange);
+    const symInfo = collectFileSymbols(
+      relPath,
+      source,
+      parsed.program,
+      lineRange,
+      tokenSpan
+    );
     const modInfo = extractModuleInfo(
       relPath,
       parsed.module,
@@ -543,9 +976,13 @@ export function indexDirectory(rootDir) {
     for (const [classId, members] of symInfo.classMembers) {
       allClassMembers.set(classId, members);
     }
+    for (const sym of symInfo.symbols) {
+      allSymbolKinds.set(sym.id, sym.kind);
+    }
 
     fileDataMap.set(relPath, {
       relPath,
+      source,
       lines,
       tokenSpan,
       program: parsed.program,
@@ -556,8 +993,15 @@ export function indexDirectory(rootDir) {
 
   const resolvedExportCache = new Map();
 
-  function resolveExport(filePath, exportName, visiting = new Set()) {
-    const cacheKey = `${filePath}\0${exportName}`;
+  function resolveExport(filePath, exportName, ns = "value", visiting = new Set()) {
+    if (ns === "any") {
+      return (
+        resolveExport(filePath, exportName, "value", visiting) ??
+        resolveExport(filePath, exportName, "type", visiting)
+      );
+    }
+
+    const cacheKey = `${filePath}\0${exportName}\0${ns}`;
     if (resolvedExportCache.has(cacheKey)) {
       return resolvedExportCache.get(cacheKey);
     }
@@ -569,26 +1013,31 @@ export function indexDirectory(rootDir) {
     visiting.add(cacheKey);
     let result = null;
 
-    const raw = fileData.rawExports.get(exportName);
+    const slot = fileData.rawExports.get(exportName);
+    const raw = slot ? (ns === "type" ? slot.type : slot.value) : null;
     if (raw) {
       if (raw.kind === "symbol") {
         result = raw.symbolId;
       } else if (raw.kind === "local") {
-        if (fileData.topLevelSymbols.has(raw.localName)) {
-          result = fileData.topLevelSymbols.get(raw.localName);
+        const localMap =
+          ns === "type" ? fileData.topLevelTypes : fileData.topLevelValues;
+        if (localMap.has(raw.localName)) {
+          result = localMap.get(raw.localName);
         } else {
-          const imp = fileData.importBindings.get(raw.localName);
+          const impSlot = fileData.importBindings.get(raw.localName);
+          const imp = impSlot ? (ns === "type" ? impSlot.type : impSlot.value) : null;
           if (imp?.kind === "import") {
-            result = resolveExport(imp.targetFile, imp.exportName, visiting);
+            result = resolveExport(imp.targetFile, imp.exportName, ns, visiting);
           }
         }
       } else if (raw.kind === "reexport") {
-        result = resolveExport(raw.targetFile, raw.importName, visiting);
+        result = resolveExport(raw.targetFile, raw.importName, ns, visiting);
       }
     } else if (exportName !== "default" && fileData.starReexports.length > 0) {
       const candidates = new Set();
-      for (const starFile of fileData.starReexports) {
-        const target = resolveExport(starFile, exportName, visiting);
+      for (const star of fileData.starReexports) {
+        if (ns === "value" && star.isType) continue;
+        const target = resolveExport(star.targetFile, exportName, ns, visiting);
         if (target) candidates.add(target);
       }
       if (candidates.size === 1) {
@@ -602,9 +1051,18 @@ export function indexDirectory(rootDir) {
   }
 
   const calls = [];
+  const refs = [];
 
   for (const fileData of fileDataMap.values()) {
-    collectFileCalls(fileData, resolveExport, allClassMembers, calls);
+    collectFileRefsAndCalls(
+      fileData,
+      fileSet,
+      resolveExport,
+      allClassMembers,
+      allSymbolKinds,
+      calls,
+      refs
+    );
   }
 
   calls.sort(
@@ -617,6 +1075,16 @@ export function indexDirectory(rootDir) {
       (a.to < b.to ? -1 : a.to > b.to ? 1 : 0)
   );
 
+  refs.sort(
+    (a, b) =>
+      (a.file < b.file ? -1 : a.file > b.file ? 1 : 0) ||
+      a.line - b.line ||
+      a.column - b.column ||
+      a.endColumn - b.endColumn ||
+      ((a.from ?? "") < (b.from ?? "") ? -1 : (a.from ?? "") > (b.from ?? "") ? 1 : 0) ||
+      (a.to < b.to ? -1 : a.to > b.to ? 1 : 0)
+  );
+
   const files = [...fileDataMap.values()]
     .sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0))
     .map((f) => ({
@@ -625,30 +1093,84 @@ export function indexDirectory(rootDir) {
       symbols: f.symbols,
     }));
 
-  return { files, calls };
+  return { files, calls, refs };
 }
 
-function collectFileCalls(fileData, resolveExport, allClassMembers, calls) {
-  const { relPath, tokenSpan, program, nodeToSymbol, importBindings } = fileData;
+function collectFileRefsAndCalls(
+  fileData,
+  fileSet,
+  resolveExport,
+  allClassMembers,
+  allSymbolKinds,
+  calls,
+  refs
+) {
+  const { relPath, source, tokenSpan, program, nodeToSymbol, importBindings } =
+    fileData;
   const scopes = [];
+  const seenRefs = new Set();
 
-  function lookup(name) {
+  function makeScope() {
+    return { values: new Map(), types: new Map() };
+  }
+
+  function lookupValue(name) {
     for (let i = scopes.length - 1; i >= 0; i--) {
-      if (scopes[i].has(name)) return scopes[i].get(name);
+      if (scopes[i].values.has(name)) return scopes[i].values.get(name);
     }
     return null;
   }
 
-  function resolveBindingToSymbolId(binding) {
+  function lookupType(name) {
+    for (let i = scopes.length - 1; i >= 0; i--) {
+      if (scopes[i].types.has(name)) return scopes[i].types.get(name);
+    }
+    return null;
+  }
+
+  function resolveBindingToSymbolId(binding, ns = "value") {
     if (!binding) return null;
     if (binding.kind === "symbol") return binding.symbolId;
     if (binding.kind === "import") {
-      return resolveExport(binding.targetFile, binding.exportName);
+      return resolveExport(binding.targetFile, binding.exportName, ns);
     }
     return null;
   }
 
-  function bindDeclarationsInBody(stmts, scope) {
+  function bindPatternInScope(pattern, scope) {
+    const ids = [];
+    collectPatternIdentifiers(pattern, ids);
+    for (const idNode of ids) {
+      const sym = nodeToSymbol.get(idNode);
+      scope.values.set(
+        idNode.name,
+        sym ? { kind: "symbol", symbolId: sym.id } : { kind: "unknown" }
+      );
+    }
+  }
+
+  function bindHoistedVars(node, scope) {
+    if (!node || typeof node.type !== "string") return;
+    if (
+      node.type === "FunctionDeclaration" ||
+      node.type === "FunctionExpression" ||
+      node.type === "ArrowFunctionExpression" ||
+      node.type === "ClassDeclaration" ||
+      node.type === "ClassExpression" ||
+      node.type === "StaticBlock"
+    ) {
+      return;
+    }
+    if (node.type === "VariableDeclaration" && node.kind === "var") {
+      for (const decl of node.declarations) {
+        bindPatternInScope(decl.id, scope);
+      }
+      return;
+    }
+    walkAstChildren(node, (c) => bindHoistedVars(c, scope));
+  }
+
+  function bindDeclarationsInBody(stmts, scope, hoistVars = false) {
     for (const stmt of stmts) {
       const target =
         stmt.type === "ExportNamedDeclaration" ||
@@ -659,70 +1181,536 @@ function collectFileCalls(fileData, resolveExport, allClassMembers, calls) {
 
       if (target.type === "FunctionDeclaration" && target.id?.name) {
         const sym = nodeToSymbol.get(target);
-        scope.set(
+        scope.values.set(
           target.id.name,
           sym ? { kind: "symbol", symbolId: sym.id } : { kind: "unknown" }
         );
       } else if (target.type === "ClassDeclaration" && target.id?.name) {
         const sym = nodeToSymbol.get(target);
-        scope.set(
+        const binding = sym
+          ? { kind: "symbol", symbolId: sym.id }
+          : { kind: "unknown" };
+        scope.values.set(target.id.name, binding);
+        scope.types.set(target.id.name, binding);
+      } else if (target.type === "TSEnumDeclaration" && target.id?.name) {
+        const sym = nodeToSymbol.get(target);
+        const binding = sym
+          ? { kind: "symbol", symbolId: sym.id }
+          : { kind: "unknown" };
+        scope.values.set(target.id.name, binding);
+        scope.types.set(target.id.name, binding);
+      } else if (
+        (target.type === "TSTypeAliasDeclaration" ||
+          target.type === "TSInterfaceDeclaration") &&
+        target.id?.name
+      ) {
+        const sym = nodeToSymbol.get(target);
+        scope.types.set(
           target.id.name,
           sym ? { kind: "symbol", symbolId: sym.id } : { kind: "unknown" }
         );
       } else if (target.type === "VariableDeclaration") {
         for (const decl of target.declarations) {
-          const sym = nodeToSymbol.get(decl);
-          if (sym && decl.id?.type === "Identifier") {
-            scope.set(decl.id.name, { kind: "symbol", symbolId: sym.id });
-          } else {
-            const names = [];
-            collectPatternNames(decl.id, names);
-            for (const n of names) scope.set(n, { kind: "unknown" });
-          }
+          bindPatternInScope(decl.id, scope);
         }
+      } else if (hoistVars) {
+        bindHoistedVars(target, scope);
       }
     }
   }
 
   function emitCall(from, to, spanNode) {
-    const { line, column, endColumn } = tokenSpan(spanNode.start, spanNode.end);
-    calls.push({ from, to, file: relPath, line, column, endColumn });
+    if (!CALLABLE_KINDS.has(allSymbolKinds.get(to))) return;
+    const span = nameTokenSpan(spanNode, source, tokenSpan) ??
+      tokenSpan(spanNode.start, spanNode.end);
+    calls.push({
+      from,
+      to,
+      file: relPath,
+      line: span.line,
+      column: span.column,
+      endColumn: span.endColumn,
+    });
+  }
+
+  function emitRef(from, to, spanNode) {
+    const span = nameTokenSpan(spanNode, source, tokenSpan) ??
+      tokenSpan(spanNode.start, spanNode.end);
+    const key = `${span.line}:${span.column}:${span.endColumn}:${to}`;
+    if (seenRefs.has(key)) return;
+    seenRefs.add(key);
+    refs.push({
+      from: from ?? null,
+      to,
+      file: relPath,
+      line: span.line,
+      column: span.column,
+      endColumn: span.endColumn,
+    });
+  }
+
+  function resolveQualifiedName(qNode, ns, enclosingSymbolId) {
+    if (!qNode) return;
+    if (qNode.type === "Identifier") {
+      const binding = ns === "type" ? lookupType(qNode.name) : lookupValue(qNode.name);
+      const targetId = resolveBindingToSymbolId(binding, ns);
+      if (targetId) emitRef(enclosingSymbolId, targetId, qNode);
+      return;
+    }
+    if (qNode.type === "TSQualifiedName") {
+      if (qNode.left?.type === "Identifier") {
+        const binding =
+          ns === "type"
+            ? lookupType(qNode.left.name) ?? lookupValue(qNode.left.name)
+            : lookupValue(qNode.left.name);
+        if (binding?.kind === "namespace") {
+          const propName = qNode.right?.name;
+          if (propName) {
+            const targetId = resolveExport(binding.targetFile, propName, ns);
+            if (targetId) emitRef(enclosingSymbolId, targetId, qNode.right);
+          }
+          return;
+        }
+        const ownerId = resolveBindingToSymbolId(binding, ns);
+        if (ownerId) {
+          emitRef(enclosingSymbolId, ownerId, qNode.left);
+          const members = allClassMembers.get(ownerId);
+          const propName = qNode.right?.name;
+          const memberId = propName ? members?.static.get(propName) : null;
+          if (memberId) emitRef(enclosingSymbolId, memberId, qNode.right);
+        }
+        return;
+      }
+      resolveQualifiedName(qNode.left, ns, enclosingSymbolId);
+    }
+  }
+
+  function bindTypeParameters(typeParamsNode, scope, enclosingSymbolId) {
+    if (!typeParamsNode?.params?.length) return;
+    for (const tp of typeParamsNode.params) {
+      const name = tp.name?.name ?? (typeof tp.name === "string" ? tp.name : null);
+      if (name) scope.types.set(name, { kind: "unknown" });
+    }
+    for (const tp of typeParamsNode.params) {
+      if (tp.constraint) visitType(tp.constraint, enclosingSymbolId);
+      if (tp.default) visitType(tp.default, enclosingSymbolId);
+    }
+  }
+
+  function collectInferNames(node, out) {
+    if (!node || typeof node.type !== "string") return;
+    if (node.type === "TSInferType") {
+      const name = node.typeParameter?.name?.name;
+      if (name) out.push(name);
+      if (node.typeParameter?.constraint) {
+        collectInferNames(node.typeParameter.constraint, out);
+      }
+      return;
+    }
+    walkAstChildren(node, (c) => collectInferNames(c, out), false);
+  }
+
+  function visitType(node, enclosingSymbolId) {
+    if (!node || typeof node.type !== "string") return;
+
+    if (node.type === "TSTypeReference") {
+      resolveQualifiedName(node.typeName, "type", enclosingSymbolId);
+      if (node.typeArguments) visitType(node.typeArguments, enclosingSymbolId);
+      return;
+    }
+
+    if (
+      node.type === "TSClassImplements" ||
+      node.type === "TSInterfaceHeritage"
+    ) {
+      resolveQualifiedName(node.expression, "type", enclosingSymbolId);
+      if (node.typeArguments) visitType(node.typeArguments, enclosingSymbolId);
+      return;
+    }
+
+    if (node.type === "TSTypeQuery") {
+      resolveQualifiedName(node.exprName, "value", enclosingSymbolId);
+      if (node.typeArguments) visitType(node.typeArguments, enclosingSymbolId);
+      return;
+    }
+
+    if (node.type === "TSTypePredicate") {
+      if (node.parameterName?.type === "Identifier") {
+        const targetId = resolveBindingToSymbolId(
+          lookupValue(node.parameterName.name),
+          "value"
+        );
+        if (targetId) emitRef(enclosingSymbolId, targetId, node.parameterName);
+      }
+      if (node.typeAnnotation) visitType(node.typeAnnotation, enclosingSymbolId);
+      return;
+    }
+
+    if (node.type === "TSMappedType") {
+      if (node.constraint) visitType(node.constraint, enclosingSymbolId);
+      const mappedScope = makeScope();
+      if (node.key?.name) mappedScope.types.set(node.key.name, { kind: "unknown" });
+      scopes.push(mappedScope);
+      if (node.nameType) visitType(node.nameType, enclosingSymbolId);
+      if (node.typeAnnotation) visitType(node.typeAnnotation, enclosingSymbolId);
+      scopes.pop();
+      return;
+    }
+
+    if (node.type === "TSConditionalType") {
+      if (node.checkType) visitType(node.checkType, enclosingSymbolId);
+      if (node.extendsType) visitType(node.extendsType, enclosingSymbolId);
+      const inferNames = [];
+      if (node.extendsType) collectInferNames(node.extendsType, inferNames);
+      if (inferNames.length > 0) {
+        const inferScope = makeScope();
+        for (const n of inferNames) inferScope.types.set(n, { kind: "unknown" });
+        scopes.push(inferScope);
+        if (node.trueType) visitType(node.trueType, enclosingSymbolId);
+        scopes.pop();
+      } else if (node.trueType) {
+        visitType(node.trueType, enclosingSymbolId);
+      }
+      if (node.falseType) visitType(node.falseType, enclosingSymbolId);
+      return;
+    }
+
+    if (
+      node.type === "TSFunctionType" ||
+      node.type === "TSConstructorType" ||
+      node.type === "TSCallSignatureDeclaration" ||
+      node.type === "TSConstructSignatureDeclaration" ||
+      node.type === "TSMethodSignature"
+    ) {
+      const sigScope = makeScope();
+      scopes.push(sigScope);
+      bindTypeParameters(node.typeParameters, sigScope, enclosingSymbolId);
+      for (const param of node.params ?? []) {
+        visitParamTypeAnnotations(param, enclosingSymbolId);
+      }
+      if (node.returnType) visitType(node.returnType, enclosingSymbolId);
+      scopes.pop();
+      return;
+    }
+
+    if (
+      node.type === "TSPropertySignature" ||
+      node.type === "TSNamedTupleMember"
+    ) {
+      if (node.typeAnnotation) visitType(node.typeAnnotation, enclosingSymbolId);
+      if (node.elementType) visitType(node.elementType, enclosingSymbolId);
+      return;
+    }
+
+    if (node.type === "TSIndexSignature") {
+      for (const param of node.parameters ?? []) {
+        visitParamTypeAnnotations(param, enclosingSymbolId);
+      }
+      if (node.typeAnnotation) visitType(node.typeAnnotation, enclosingSymbolId);
+      return;
+    }
+
+    if (node.type === "Identifier") return;
+
+    walkAstChildren(node, (c) => visitType(c, enclosingSymbolId), false);
+  }
+
+  function visitParamTypeAnnotations(pattern, enclosingSymbolId) {
+    if (!pattern) return;
+    if (pattern.typeAnnotation) visitType(pattern.typeAnnotation, enclosingSymbolId);
+    switch (pattern.type) {
+      case "TSParameterProperty":
+        visitParamTypeAnnotations(pattern.parameter, enclosingSymbolId);
+        break;
+      case "AssignmentPattern":
+        visitParamTypeAnnotations(pattern.left, enclosingSymbolId);
+        break;
+      case "RestElement":
+        visitParamTypeAnnotations(pattern.argument, enclosingSymbolId);
+        break;
+      case "ArrayPattern":
+        for (const el of pattern.elements) {
+          visitParamTypeAnnotations(el, enclosingSymbolId);
+        }
+        break;
+      case "ObjectPattern":
+        for (const prop of pattern.properties) {
+          if (prop.type === "RestElement") {
+            visitParamTypeAnnotations(prop.argument, enclosingSymbolId);
+          } else {
+            visitParamTypeAnnotations(prop.value, enclosingSymbolId);
+          }
+        }
+        break;
+    }
+  }
+
+  function visitBindingPattern(pattern, enclosingSymbolId, thisCtx) {
+    if (!pattern) return;
+    if (pattern.typeAnnotation) visitType(pattern.typeAnnotation, enclosingSymbolId);
+    switch (pattern.type) {
+      case "TSParameterProperty":
+        for (const dec of pattern.decorators ?? []) {
+          visit(dec, enclosingSymbolId, thisCtx);
+        }
+        visitBindingPattern(pattern.parameter, enclosingSymbolId, thisCtx);
+        break;
+      case "Identifier":
+        break;
+      case "AssignmentPattern":
+        visitBindingPattern(pattern.left, enclosingSymbolId, thisCtx);
+        visit(pattern.right, enclosingSymbolId, thisCtx);
+        break;
+      case "RestElement":
+        visitBindingPattern(pattern.argument, enclosingSymbolId, thisCtx);
+        break;
+      case "ArrayPattern":
+        for (const el of pattern.elements) {
+          visitBindingPattern(el, enclosingSymbolId, thisCtx);
+        }
+        break;
+      case "ObjectPattern":
+        for (const prop of pattern.properties) {
+          if (prop.type === "RestElement") {
+            visitBindingPattern(prop.argument, enclosingSymbolId, thisCtx);
+          } else {
+            if (prop.computed) visit(prop.key, enclosingSymbolId, thisCtx);
+            visitBindingPattern(prop.value, enclosingSymbolId, thisCtx);
+          }
+        }
+        break;
+    }
+  }
+
+  function visitAssignmentTarget(target, enclosingSymbolId, thisCtx) {
+    if (!target) return;
+    switch (target.type) {
+      case "Identifier":
+      case "MemberExpression":
+        visit(target, enclosingSymbolId, thisCtx);
+        break;
+      case "AssignmentPattern":
+        visitAssignmentTarget(target.left, enclosingSymbolId, thisCtx);
+        visit(target.right, enclosingSymbolId, thisCtx);
+        break;
+      case "RestElement":
+        visitAssignmentTarget(target.argument, enclosingSymbolId, thisCtx);
+        break;
+      case "ArrayPattern":
+        for (const el of target.elements) {
+          visitAssignmentTarget(el, enclosingSymbolId, thisCtx);
+        }
+        break;
+      case "ObjectPattern":
+        for (const prop of target.properties) {
+          if (prop.type === "RestElement") {
+            visitAssignmentTarget(prop.argument, enclosingSymbolId, thisCtx);
+          } else {
+            if (prop.computed) visit(prop.key, enclosingSymbolId, thisCtx);
+            visitAssignmentTarget(prop.value, enclosingSymbolId, thisCtx);
+          }
+        }
+        break;
+      default:
+        visit(target, enclosingSymbolId, thisCtx);
+        break;
+    }
+  }
+
+  function visitJSXName(nameNode, enclosingSymbolId, thisCtx) {
+    if (!nameNode) return;
+    if (nameNode.type === "JSXIdentifier") {
+      if (/^[A-Z_$]/.test(nameNode.name)) {
+        const targetId = resolveBindingToSymbolId(lookupValue(nameNode.name), "value");
+        if (targetId) emitRef(enclosingSymbolId, targetId, nameNode);
+      }
+      return;
+    }
+    if (nameNode.type === "JSXMemberExpression") {
+      const obj = nameNode.object;
+      const prop = nameNode.property;
+      if (obj?.type === "JSXIdentifier") {
+        const binding = lookupValue(obj.name);
+        if (binding?.kind === "namespace") {
+          const targetId = prop?.name
+            ? resolveExport(binding.targetFile, prop.name, "value")
+            : null;
+          if (targetId) emitRef(enclosingSymbolId, targetId, prop);
+          return;
+        }
+        const ownerId = resolveBindingToSymbolId(binding, "value");
+        if (ownerId) {
+          emitRef(enclosingSymbolId, ownerId, obj);
+          const members = allClassMembers.get(ownerId);
+          const memberId = prop?.name ? members?.static.get(prop.name) : null;
+          if (memberId) emitRef(enclosingSymbolId, memberId, prop);
+        }
+        return;
+      }
+      visitJSXName(obj, enclosingSymbolId, thisCtx);
+    }
   }
 
   function visit(node, enclosingSymbolId, thisCtx) {
     if (!node || typeof node.type !== "string") return;
 
+    if (node.type === "Identifier") {
+      const targetId = resolveBindingToSymbolId(lookupValue(node.name), "value");
+      if (targetId) emitRef(enclosingSymbolId, targetId, node);
+      return;
+    }
+
+    if (node.type === "ImportDeclaration") {
+      const targetFile = node.source?.value
+        ? resolveRelativeSpecifier(relPath, node.source.value, fileSet)
+        : null;
+      if (!targetFile) return;
+      const declIsType = node.importKind === "type";
+      for (const spec of node.specifiers ?? []) {
+        const ns = declIsType || spec.importKind === "type" ? "type" : "any";
+        if (spec.type === "ImportDefaultSpecifier" && spec.local) {
+          const targetId = resolveExport(targetFile, "default", ns);
+          if (targetId) emitRef(null, targetId, spec.local);
+        } else if (spec.type === "ImportSpecifier" && spec.imported) {
+          const importedName = spec.imported.name ?? spec.imported.value;
+          if (importedName) {
+            const targetId = resolveExport(targetFile, importedName, ns);
+            if (targetId) emitRef(null, targetId, spec.imported);
+          }
+        }
+      }
+      return;
+    }
+
+    if (node.type === "ExportNamedDeclaration") {
+      if (node.declaration) {
+        visit(node.declaration, enclosingSymbolId, thisCtx);
+        return;
+      }
+      const declIsType = node.exportKind === "type";
+      if (node.source?.value) {
+        const targetFile = resolveRelativeSpecifier(
+          relPath,
+          node.source.value,
+          fileSet
+        );
+        if (!targetFile) return;
+        for (const spec of node.specifiers ?? []) {
+          if (spec.type !== "ExportSpecifier" || !spec.local) continue;
+          const localName = spec.local.name ?? spec.local.value;
+          if (!localName) continue;
+          const ns = declIsType || spec.exportKind === "type" ? "type" : "any";
+          const targetId = resolveExport(targetFile, localName, ns);
+          if (targetId) emitRef(null, targetId, spec.local);
+        }
+      } else {
+        for (const spec of node.specifiers ?? []) {
+          if (spec.type !== "ExportSpecifier" || !spec.local?.name) continue;
+          const isType = declIsType || spec.exportKind === "type";
+          const targetId = isType
+            ? resolveBindingToSymbolId(lookupType(spec.local.name), "type")
+            : resolveBindingToSymbolId(lookupValue(spec.local.name), "value") ??
+              resolveBindingToSymbolId(lookupType(spec.local.name), "type");
+          if (targetId) emitRef(null, targetId, spec.local);
+        }
+      }
+      return;
+    }
+
+    if (node.type === "ExportAllDeclaration") {
+      return;
+    }
+
+    if (node.type === "ExportDefaultDeclaration") {
+      if (node.declaration) {
+        visit(node.declaration, enclosingSymbolId, thisCtx);
+      }
+      return;
+    }
+
+    if (node.type === "VariableDeclaration") {
+      for (const decl of node.declarations) {
+        visitBindingPattern(decl.id, enclosingSymbolId, thisCtx);
+        if (decl.init) visit(decl.init, enclosingSymbolId, thisCtx);
+      }
+      return;
+    }
+
+    if (node.type === "MemberExpression") {
+      visit(node.object, enclosingSymbolId, thisCtx);
+      if (node.computed) {
+        visit(node.property, enclosingSymbolId, thisCtx);
+      } else {
+        const propName =
+          node.property?.type === "Identifier"
+            ? node.property.name
+            : node.property?.type === "PrivateIdentifier"
+              ? `#${node.property.name}`
+              : null;
+        if (propName) {
+          const obj = unwrapExpr(node.object);
+          if (obj?.type === "ThisExpression" && thisCtx) {
+            const members = allClassMembers.get(thisCtx.classId);
+            const map = thisCtx.isStatic ? members?.static : members?.instance;
+            const targetId = map?.get(propName);
+            if (targetId) emitRef(enclosingSymbolId, targetId, node.property);
+          } else if (obj?.type === "Identifier") {
+            const binding = lookupValue(obj.name);
+            if (binding?.kind === "namespace") {
+              const targetId = resolveExport(binding.targetFile, propName, "value");
+              if (targetId) emitRef(enclosingSymbolId, targetId, node.property);
+            } else {
+              const ownerId = resolveBindingToSymbolId(binding, "value");
+              const members = ownerId ? allClassMembers.get(ownerId) : null;
+              const targetId = members?.static.get(propName);
+              if (targetId) emitRef(enclosingSymbolId, targetId, node.property);
+            }
+          }
+        }
+      }
+      return;
+    }
+
     if (node.type === "CallExpression") {
       if (enclosingSymbolId) {
         const callee = unwrapExpr(node.callee);
         if (callee?.type === "Identifier") {
-          const targetId = resolveBindingToSymbolId(lookup(callee.name));
+          const targetId = resolveBindingToSymbolId(
+            lookupValue(callee.name),
+            "value"
+          );
           if (targetId) emitCall(enclosingSymbolId, targetId, callee);
         } else if (
           callee?.type === "MemberExpression" &&
           !callee.computed &&
-          callee.property?.type === "Identifier"
+          (callee.property?.type === "Identifier" ||
+            callee.property?.type === "PrivateIdentifier")
         ) {
+          const propName =
+            callee.property.type === "PrivateIdentifier"
+              ? `#${callee.property.name}`
+              : callee.property.name;
           const obj = unwrapExpr(callee.object);
           if (obj?.type === "ThisExpression" && thisCtx) {
             const members = allClassMembers.get(thisCtx.classId);
             const map = thisCtx.isStatic ? members?.static : members?.instance;
-            const targetId = map?.get(callee.property.name);
+            const targetId = map?.get(propName);
             if (targetId) emitCall(enclosingSymbolId, targetId, callee.property);
           } else if (obj?.type === "Identifier") {
-            const binding = lookup(obj.name);
+            const binding = lookupValue(obj.name);
             if (binding?.kind === "namespace") {
               const targetId = resolveExport(
                 binding.targetFile,
-                callee.property.name
+                propName,
+                "value"
               );
               if (targetId) {
                 emitCall(enclosingSymbolId, targetId, callee.property);
               }
             } else {
-              const classId = resolveBindingToSymbolId(binding);
+              const classId = resolveBindingToSymbolId(binding, "value");
               const members = classId ? allClassMembers.get(classId) : null;
-              const targetId = members?.static.get(callee.property.name);
+              const targetId = members?.static.get(propName);
               if (targetId) {
                 emitCall(enclosingSymbolId, targetId, callee.property);
               }
@@ -730,7 +1718,11 @@ function collectFileCalls(fileData, resolveExport, allClassMembers, calls) {
           }
         }
       }
-      walkAstChildren(node, (c) => visit(c, enclosingSymbolId, thisCtx));
+      visit(node.callee, enclosingSymbolId, thisCtx);
+      if (node.typeArguments) visitType(node.typeArguments, enclosingSymbolId);
+      for (const arg of node.arguments ?? []) {
+        visit(arg, enclosingSymbolId, thisCtx);
+      }
       return;
     }
 
@@ -738,7 +1730,10 @@ function collectFileCalls(fileData, resolveExport, allClassMembers, calls) {
       if (enclosingSymbolId) {
         const callee = unwrapExpr(node.callee);
         if (callee?.type === "Identifier") {
-          const targetId = resolveBindingToSymbolId(lookup(callee.name));
+          const targetId = resolveBindingToSymbolId(
+            lookupValue(callee.name),
+            "value"
+          );
           if (targetId) emitCall(enclosingSymbolId, targetId, callee);
         } else if (
           callee?.type === "MemberExpression" &&
@@ -747,11 +1742,12 @@ function collectFileCalls(fileData, resolveExport, allClassMembers, calls) {
         ) {
           const obj = unwrapExpr(callee.object);
           if (obj?.type === "Identifier") {
-            const binding = lookup(obj.name);
+            const binding = lookupValue(obj.name);
             if (binding?.kind === "namespace") {
               const targetId = resolveExport(
                 binding.targetFile,
-                callee.property.name
+                callee.property.name,
+                "value"
               );
               if (targetId) {
                 emitCall(enclosingSymbolId, targetId, callee.property);
@@ -760,7 +1756,95 @@ function collectFileCalls(fileData, resolveExport, allClassMembers, calls) {
           }
         }
       }
-      walkAstChildren(node, (c) => visit(c, enclosingSymbolId, thisCtx));
+      visit(node.callee, enclosingSymbolId, thisCtx);
+      if (node.typeArguments) visitType(node.typeArguments, enclosingSymbolId);
+      for (const arg of node.arguments ?? []) {
+        visit(arg, enclosingSymbolId, thisCtx);
+      }
+      return;
+    }
+
+    if (node.type === "ObjectExpression") {
+      for (const prop of node.properties ?? []) {
+        if (prop.type === "SpreadElement") {
+          visit(prop.argument, enclosingSymbolId, thisCtx);
+        } else if (prop.type === "Property") {
+          if (prop.shorthand) {
+            visit(prop.value, enclosingSymbolId, thisCtx);
+          } else {
+            if (prop.computed) visit(prop.key, enclosingSymbolId, thisCtx);
+            visit(prop.value, enclosingSymbolId, thisCtx);
+          }
+        }
+      }
+      return;
+    }
+
+    if (node.type === "AssignmentExpression") {
+      visitAssignmentTarget(node.left, enclosingSymbolId, thisCtx);
+      visit(node.right, enclosingSymbolId, thisCtx);
+      return;
+    }
+
+    if (node.type === "LabeledStatement") {
+      if (node.body) visit(node.body, enclosingSymbolId, thisCtx);
+      return;
+    }
+
+    if (
+      node.type === "BreakStatement" ||
+      node.type === "ContinueStatement" ||
+      node.type === "MetaProperty" ||
+      node.type === "TSDeclareFunction"
+    ) {
+      return;
+    }
+
+    if (
+      node.type === "TSAsExpression" ||
+      node.type === "TSSatisfiesExpression" ||
+      node.type === "TSTypeAssertion"
+    ) {
+      visit(node.expression, enclosingSymbolId, thisCtx);
+      if (node.typeAnnotation) visitType(node.typeAnnotation, enclosingSymbolId);
+      return;
+    }
+
+    if (node.type === "TSInstantiationExpression") {
+      visit(node.expression, enclosingSymbolId, thisCtx);
+      if (node.typeArguments) visitType(node.typeArguments, enclosingSymbolId);
+      return;
+    }
+
+    if (node.type === "TSTypeAliasDeclaration") {
+      const sym = nodeToSymbol.get(node);
+      const nextEnclosing = sym ? sym.id : enclosingSymbolId;
+      const typeScope = makeScope();
+      scopes.push(typeScope);
+      bindTypeParameters(node.typeParameters, typeScope, nextEnclosing);
+      if (node.typeAnnotation) visitType(node.typeAnnotation, nextEnclosing);
+      scopes.pop();
+      return;
+    }
+
+    if (node.type === "TSInterfaceDeclaration") {
+      const sym = nodeToSymbol.get(node);
+      const nextEnclosing = sym ? sym.id : enclosingSymbolId;
+      const typeScope = makeScope();
+      scopes.push(typeScope);
+      bindTypeParameters(node.typeParameters, typeScope, nextEnclosing);
+      for (const ext of node.extends ?? []) visitType(ext, nextEnclosing);
+      if (node.body) visitType(node.body, nextEnclosing);
+      scopes.pop();
+      return;
+    }
+
+    if (node.type === "TSEnumDeclaration") {
+      const sym = nodeToSymbol.get(node);
+      const nextEnclosing = sym ? sym.id : enclosingSymbolId;
+      for (const member of node.body?.members ?? []) {
+        if (member.initializer) visit(member.initializer, nextEnclosing, null);
+      }
       return;
     }
 
@@ -768,31 +1852,60 @@ function collectFileCalls(fileData, resolveExport, allClassMembers, calls) {
       const sym = nodeToSymbol.get(node);
       const nextEnclosing = sym ? sym.id : enclosingSymbolId;
       const classId = sym ? sym.id : null;
+      const classScope = makeScope();
+      if (node.type === "ClassExpression" && node.id?.name) {
+        const b = sym ? { kind: "symbol", symbolId: sym.id } : { kind: "unknown" };
+        classScope.values.set(node.id.name, b);
+        classScope.types.set(node.id.name, b);
+      }
+      scopes.push(classScope);
+      bindTypeParameters(node.typeParameters, classScope, nextEnclosing);
+      for (const dec of node.decorators ?? []) {
+        visit(dec, enclosingSymbolId, thisCtx);
+      }
       if (node.superClass) visit(node.superClass, nextEnclosing, thisCtx);
+      if (node.superTypeArguments) {
+        visitType(node.superTypeArguments, nextEnclosing);
+      }
+      for (const impl of node.implements ?? []) {
+        visitType(impl, nextEnclosing);
+      }
       for (const item of node.body?.body ?? []) {
+        for (const dec of item.decorators ?? []) {
+          visit(dec, nextEnclosing, thisCtx);
+        }
+        if (item.computed && item.key) visit(item.key, nextEnclosing, thisCtx);
         if (item.type === "MethodDefinition" && item.value) {
           const mSym = nodeToSymbol.get(item);
           const mEnclosing = mSym ? mSym.id : nextEnclosing;
           const mThis = classId ? { classId, isStatic: !!item.static } : null;
           visitFunction(item.value, mEnclosing, mThis);
-        } else if (item.type === "PropertyDefinition" && item.value) {
+        } else if (
+          item.type === "PropertyDefinition" ||
+          item.type === "AccessorProperty"
+        ) {
           const pSym = nodeToSymbol.get(item);
           const pEnclosing = pSym ? pSym.id : nextEnclosing;
           const pThis = classId ? { classId, isStatic: !!item.static } : null;
-          if (isFunctionExpr(item.value)) {
-            visitFunction(unwrapExpr(item.value), pEnclosing, pThis);
-          } else {
-            visit(item.value, pEnclosing, pThis);
+          if (item.typeAnnotation) visitType(item.typeAnnotation, pEnclosing);
+          if (item.value) {
+            if (item.type === "PropertyDefinition" && isFunctionExpr(item.value)) {
+              visitWrapperTypes(item.value, pEnclosing);
+              visitFunction(unwrapExpr(item.value), pEnclosing, pThis);
+            } else {
+              visit(item.value, pEnclosing, pThis);
+            }
           }
         } else if (item.type === "StaticBlock") {
           const sThis = classId ? { classId, isStatic: true } : null;
-          const blockScope = new Map();
-          bindDeclarationsInBody(item.body ?? [], blockScope);
+          const blockScope = makeScope();
+          bindDeclarationsInBody(item.body ?? [], blockScope, true);
           scopes.push(blockScope);
           for (const st of item.body ?? []) visit(st, nextEnclosing, sThis);
           scopes.pop();
         }
       }
+      scopes.pop();
       return;
     }
 
@@ -810,68 +1923,132 @@ function collectFileCalls(fileData, resolveExport, allClassMembers, calls) {
     }
 
     if (node.type === "BlockStatement") {
-      const blockScope = new Map();
-      bindDeclarationsInBody(node.body ?? [], blockScope);
+      const blockScope = makeScope();
+      bindDeclarationsInBody(node.body ?? [], blockScope, false);
       scopes.push(blockScope);
       for (const st of node.body ?? []) visit(st, enclosingSymbolId, thisCtx);
       scopes.pop();
       return;
     }
 
-    if (node.type === "CatchClause") {
-      const catchScope = new Map();
-      if (node.param) {
-        const names = [];
-        collectPatternNames(node.param, names);
-        for (const n of names) catchScope.set(n, { kind: "unknown" });
+    if (node.type === "SwitchStatement") {
+      if (node.discriminant) visit(node.discriminant, enclosingSymbolId, thisCtx);
+      const switchScope = makeScope();
+      const allCaseStmts = [];
+      for (const c of node.cases ?? []) {
+        for (const st of c.consequent ?? []) allCaseStmts.push(st);
       }
+      bindDeclarationsInBody(allCaseStmts, switchScope, false);
+      scopes.push(switchScope);
+      for (const c of node.cases ?? []) {
+        if (c.test) visit(c.test, enclosingSymbolId, thisCtx);
+        for (const st of c.consequent ?? []) {
+          visit(st, enclosingSymbolId, thisCtx);
+        }
+      }
+      scopes.pop();
+      return;
+    }
+
+    if (node.type === "CatchClause") {
+      const catchScope = makeScope();
+      if (node.param) bindPatternInScope(node.param, catchScope);
       scopes.push(catchScope);
+      if (node.param) visitBindingPattern(node.param, enclosingSymbolId, thisCtx);
       if (node.body) visit(node.body, enclosingSymbolId, thisCtx);
       scopes.pop();
       return;
     }
 
-    if (
-      node.type === "ForStatement" ||
-      node.type === "ForInStatement" ||
-      node.type === "ForOfStatement"
-    ) {
-      const loopScope = new Map();
-      const init = node.type === "ForStatement" ? node.init : node.left;
-      if (init?.type === "VariableDeclaration") {
-        bindDeclarationsInBody([init], loopScope);
+    if (node.type === "ForStatement") {
+      const loopScope = makeScope();
+      if (node.init?.type === "VariableDeclaration") {
+        bindDeclarationsInBody([node.init], loopScope, false);
       }
       scopes.push(loopScope);
-      walkAstChildren(node, (c) => visit(c, enclosingSymbolId, thisCtx));
+      if (node.init) visit(node.init, enclosingSymbolId, thisCtx);
+      if (node.test) visit(node.test, enclosingSymbolId, thisCtx);
+      if (node.update) visit(node.update, enclosingSymbolId, thisCtx);
+      if (node.body) visit(node.body, enclosingSymbolId, thisCtx);
       scopes.pop();
+      return;
+    }
+
+    if (node.type === "ForInStatement" || node.type === "ForOfStatement") {
+      const loopScope = makeScope();
+      if (node.left?.type === "VariableDeclaration") {
+        bindDeclarationsInBody([node.left], loopScope, false);
+        scopes.push(loopScope);
+        visit(node.left, enclosingSymbolId, thisCtx);
+      } else {
+        scopes.push(loopScope);
+        visitAssignmentTarget(node.left, enclosingSymbolId, thisCtx);
+      }
+      if (node.right) visit(node.right, enclosingSymbolId, thisCtx);
+      if (node.body) visit(node.body, enclosingSymbolId, thisCtx);
+      scopes.pop();
+      return;
+    }
+
+    if (node.type === "JSXOpeningElement") {
+      visitJSXName(node.name, enclosingSymbolId, thisCtx);
+      if (node.typeArguments) visitType(node.typeArguments, enclosingSymbolId);
+      for (const attr of node.attributes ?? []) {
+        if (attr.type === "JSXSpreadAttribute") {
+          visit(attr.argument, enclosingSymbolId, thisCtx);
+        } else if (attr.type === "JSXAttribute" && attr.value) {
+          visit(attr.value, enclosingSymbolId, thisCtx);
+        }
+      }
+      return;
+    }
+
+    if (node.type === "JSXClosingElement") {
+      visitJSXName(node.name, enclosingSymbolId, thisCtx);
       return;
     }
 
     walkAstChildren(node, (c) => visit(c, enclosingSymbolId, thisCtx));
   }
 
+  function visitWrapperTypes(node, enclosingSymbolId) {
+    let cur = node;
+    while (
+      cur &&
+      (cur.type === "ParenthesizedExpression" ||
+        cur.type === "TSAsExpression" ||
+        cur.type === "TSSatisfiesExpression" ||
+        cur.type === "TSNonNullExpression" ||
+        cur.type === "TSTypeAssertion" ||
+        cur.type === "TSInstantiationExpression")
+    ) {
+      if (cur.typeAnnotation) visitType(cur.typeAnnotation, enclosingSymbolId);
+      if (cur.typeArguments) visitType(cur.typeArguments, enclosingSymbolId);
+      cur = cur.expression;
+    }
+  }
+
   function visitFunction(fnNode, enclosingSymbolId, thisCtx) {
-    const fnScope = new Map();
+    const fnScope = makeScope();
+    scopes.push(fnScope);
+    bindTypeParameters(fnNode.typeParameters, fnScope, enclosingSymbolId);
     if (fnNode.type === "FunctionExpression" && fnNode.id?.name) {
       const sym = nodeToSymbol.get(fnNode);
-      fnScope.set(
+      fnScope.values.set(
         fnNode.id.name,
         sym ? { kind: "symbol", symbolId: sym.id } : { kind: "unknown" }
       );
     }
     for (const param of fnNode.params ?? []) {
-      const names = [];
-      collectPatternNames(param, names);
-      for (const n of names) fnScope.set(n, { kind: "unknown" });
+      bindPatternInScope(param, fnScope);
     }
-    scopes.push(fnScope);
-    // Walk default parameter initializers in fnScope so calls in default args resolve
     for (const param of fnNode.params ?? []) {
-      walkAstChildren(param, (c) => visit(c, enclosingSymbolId, thisCtx));
+      visitBindingPattern(param, enclosingSymbolId, thisCtx);
     }
+    if (fnNode.returnType) visitType(fnNode.returnType, enclosingSymbolId);
     if (fnNode.body) {
       if (fnNode.body.type === "BlockStatement") {
-        bindDeclarationsInBody(fnNode.body.body ?? [], fnScope);
+        bindDeclarationsInBody(fnNode.body.body ?? [], fnScope, true);
         for (const st of fnNode.body.body ?? []) {
           visit(st, enclosingSymbolId, thisCtx);
         }
@@ -882,11 +2059,12 @@ function collectFileCalls(fileData, resolveExport, allClassMembers, calls) {
     scopes.pop();
   }
 
-  const topScope = new Map();
-  for (const [name, binding] of importBindings) {
-    topScope.set(name, binding);
+  const topScope = makeScope();
+  for (const [name, slot] of importBindings) {
+    if (slot.value) topScope.values.set(name, slot.value);
+    if (slot.type) topScope.types.set(name, slot.type);
   }
-  bindDeclarationsInBody(program.body ?? [], topScope);
+  bindDeclarationsInBody(program.body ?? [], topScope, true);
   scopes.push(topScope);
   for (const stmt of program.body ?? []) {
     visit(stmt, null, null);

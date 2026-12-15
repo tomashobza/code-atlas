@@ -25,6 +25,8 @@ final class Viewer: NSView {
 
     private let atlasScene: AtlasScene
     private let canvasView: AtlasSCNView
+    private let transitionOverlay: NeighborhoodTransitionOverlay
+    private let hoverInspector: HoverInspectorView
     private let hudView: HUDContainerView
 
     private let backButton: NSButton
@@ -67,6 +69,8 @@ final class Viewer: NSView {
             frame: .zero,
             options: [SCNView.Option.preferredRenderingAPI.rawValue: SCNRenderingAPI.metal.rawValue]
         )
+        self.transitionOverlay = NeighborhoodTransitionOverlay(frame: .zero)
+        self.hoverInspector = HoverInspectorView(frame: .zero)
         self.hudView = HUDContainerView(frame: .zero)
 
         self.backButton = Viewer.makeIconButton(symbol: "chevron.left", tooltip: "Jump Back (⌃O)")
@@ -92,6 +96,7 @@ final class Viewer: NSView {
     deinit {
         animationTimer?.invalidate()
         coalesceTimer?.invalidate()
+        transitionOverlay.cancel()
     }
 
     override var acceptsFirstResponder: Bool { true }
@@ -116,6 +121,7 @@ final class Viewer: NSView {
             applySceneUpdate()
         } else if size != lastViewport {
             lastViewport = size
+            transitionOverlay.cancel()
             applySceneUpdate()
         }
     }
@@ -126,6 +132,20 @@ final class Viewer: NSView {
     var focusedGraphSymbol: String? { graphSymbol }
     var isShowingSymbolGraph: Bool { graphSymbol != nil }
     var sceneUpdateCount: Int { _sceneUpdateCount }
+    var currentHoverInfo: AtlasHoverInfo? { hoverInspector.currentInfo }
+    var reduceMotionOverride: Bool?
+    var isTransitionActive: Bool { transitionOverlay.isActive }
+    var activeTransitionDirection: NeighborhoodTransitionDirection? { transitionOverlay.currentDirection }
+    var activeTransitionItemCount: Int { transitionOverlay.itemCount }
+    var transitionOverlayView: NeighborhoodTransitionOverlay { transitionOverlay }
+
+    func cancelTransition() {
+        transitionOverlay.cancel()
+    }
+
+    func setTransitionProgressForTesting(_ progress: CGFloat) {
+        transitionOverlay.setProgressForTesting(progress)
+    }
 
     // MARK: - Setup
 
@@ -139,11 +159,25 @@ final class Viewer: NSView {
         canvasView.owner = self
 
         addSubview(canvasView)
+        transitionOverlay.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(transitionOverlay)
+        hoverInspector.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(hoverInspector)
         NSLayoutConstraint.activate([
             canvasView.leadingAnchor.constraint(equalTo: leadingAnchor),
             canvasView.trailingAnchor.constraint(equalTo: trailingAnchor),
             canvasView.topAnchor.constraint(equalTo: topAnchor),
             canvasView.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            transitionOverlay.leadingAnchor.constraint(equalTo: leadingAnchor),
+            transitionOverlay.trailingAnchor.constraint(equalTo: trailingAnchor),
+            transitionOverlay.topAnchor.constraint(equalTo: topAnchor),
+            transitionOverlay.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            hoverInspector.leadingAnchor.constraint(equalTo: leadingAnchor),
+            hoverInspector.trailingAnchor.constraint(equalTo: trailingAnchor),
+            hoverInspector.topAnchor.constraint(equalTo: topAnchor),
+            hoverInspector.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
     }
 
@@ -322,6 +356,13 @@ final class Viewer: NSView {
         )
     }
 
+    func worldToScreen(_ point: CGPoint) -> CGPoint {
+        CGPoint(
+            x: bounds.midX + (point.x - center.x) * scale,
+            y: bounds.midY + (point.y - center.y) * scale
+        )
+    }
+
     private func zoom(to newScale: CGFloat, around viewPoint: CGPoint, coalesced: Bool) {
         let clamped = clampScale(newScale)
         let worldPoint = screenToWorld(viewPoint)
@@ -340,6 +381,8 @@ final class Viewer: NSView {
     // MARK: - Smooth Camera Animation
 
     private func animateCamera(to targetCenter: CGPoint, scale targetScale: CGFloat, duration: CFTimeInterval = 0.35) {
+        hoverInspector.clear()
+        transitionOverlay.cancel()
         stopAnimation()
         ignoreMomentum = true
 
@@ -421,9 +464,62 @@ final class Viewer: NSView {
         forwardStack.removeAll()
     }
 
+    private var shouldReduceMotion: Bool {
+        reduceMotionOverride ?? NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    private func captureCanvasSnapshot() -> CGImage? {
+        guard bounds.size.width > 0, bounds.size.height > 0 else { return nil }
+        let image = canvasView.snapshot()
+        var rect = NSRect(origin: .zero, size: image.size)
+        return image.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+    }
+
+    private func beginNeighborhoodTransition(
+        direction: NeighborhoodTransitionDirection,
+        symbolID: String,
+        atlasCenter: CGPoint,
+        atlasScale: CGFloat,
+        graphCenter: CGPoint,
+        graphScale: CGFloat,
+        snapshot: CGImage?
+    ) {
+        guard bounds.size.width > 0, bounds.size.height > 0,
+              let neighborhood = atlasScene.symbolNeighborhood(for: symbolID) else {
+            return
+        }
+        let bgColor = (atlasScene.scene.background.contents as? NSColor)
+            ?? NSColor(srgbRed: 0.055, green: 0.067, blue: 0.090, alpha: 1.0)
+        let plan = NeighborhoodTransitionPlanner.makePlan(
+            direction: direction,
+            neighborhood: neighborhood,
+            atlasCenter: atlasCenter,
+            atlasScale: atlasScale,
+            graphCenter: graphCenter,
+            graphScale: graphScale,
+            viewport: bounds.size,
+            backgroundColor: bgColor,
+            backdropImage: snapshot,
+            reduceMotion: shouldReduceMotion,
+            atlasPosition: { [atlasScene] id in
+                atlasScene.position(of: id, graphSymbol: nil)
+            }
+        )
+        transitionOverlay.start(plan: plan)
+    }
+
     func openSymbolGraph(for symbolID: String) {
         flushPendingSceneUpdate()
         guard atlasScene.symbolNeighborhood(for: symbolID) != nil else { return }
+        hoverInspector.clear()
+        transitionOverlay.cancel()
+
+        let prevGraph = graphSymbol
+        let prevCenter = center
+        let prevScale = scale
+        let shouldAnimate = prevGraph == nil && bounds.size.width > 0 && bounds.size.height > 0
+        let snapshot = shouldAnimate ? captureCanvasSnapshot() : nil
+
         pushJumpOrigin()
         stopAnimation()
         ignoreMomentum = true
@@ -435,6 +531,17 @@ final class Viewer: NSView {
             center = initialCenter
             scale = clampScale(initialScale)
             applySceneUpdate()
+            if shouldAnimate {
+                beginNeighborhoodTransition(
+                    direction: .atlasToGraph,
+                    symbolID: symbolID,
+                    atlasCenter: prevCenter,
+                    atlasScale: prevScale,
+                    graphCenter: center,
+                    graphScale: scale,
+                    snapshot: snapshot
+                )
+            }
         } else {
             updateHUD()
         }
@@ -446,6 +553,13 @@ final class Viewer: NSView {
             jumpBack()
             return
         }
+        hoverInspector.clear()
+        transitionOverlay.cancel()
+        let prevCenter = center
+        let prevScale = scale
+        let shouldAnimate = bounds.size.width > 0 && bounds.size.height > 0
+        let snapshot = shouldAnimate ? captureCanvasSnapshot() : nil
+
         pushJumpOrigin()
         stopAnimation()
         ignoreMomentum = true
@@ -459,10 +573,22 @@ final class Viewer: NSView {
             scale = clampScale(initialScale)
         }
         applySceneUpdate()
+        if shouldAnimate {
+            beginNeighborhoodTransition(
+                direction: .graphToAtlas,
+                symbolID: sym,
+                atlasCenter: center,
+                atlasScale: scale,
+                graphCenter: prevCenter,
+                graphScale: prevScale,
+                snapshot: snapshot
+            )
+        }
     }
 
     private func jumpToTarget(at viewPoint: CGPoint) {
         flushPendingSceneUpdate()
+        transitionOverlay.cancel()
         let world = screenToWorld(viewPoint)
         guard let hit = atlasScene.hitTarget(at: world, graphSymbol: graphSymbol) else { return }
 
@@ -482,6 +608,13 @@ final class Viewer: NSView {
 
         case .graphNode(let id):
             if let sourcePos = atlasScene.position(of: id, graphSymbol: nil) {
+                let prevGraph = graphSymbol
+                let prevCenter = center
+                let prevScale = scale
+                let shouldAnimate = prevGraph != nil && bounds.size.width > 0 && bounds.size.height > 0
+                let snapshot = shouldAnimate ? captureCanvasSnapshot() : nil
+
+                hoverInspector.clear()
                 pushJumpOrigin()
                 stopAnimation()
                 ignoreMomentum = true
@@ -489,6 +622,18 @@ final class Viewer: NSView {
                 center = sourcePos
                 scale = clampScale(Self.readingScale)
                 applySceneUpdate()
+
+                if shouldAnimate, let prevSym = prevGraph {
+                    beginNeighborhoodTransition(
+                        direction: .graphToAtlas,
+                        symbolID: prevSym,
+                        atlasCenter: center,
+                        atlasScale: scale,
+                        graphCenter: prevCenter,
+                        graphScale: prevScale,
+                        snapshot: snapshot
+                    )
+                }
                 return
             }
             guard let activeSym = graphSymbol,
@@ -514,12 +659,46 @@ final class Viewer: NSView {
 
     private func restoreExactCameraState(_ state: CameraState) {
         if state.graphSymbol != graphSymbol {
+            hoverInspector.clear()
+            transitionOverlay.cancel()
+
+            let prevGraph = graphSymbol
+            let prevCenter = center
+            let prevScale = scale
+            let canAnimate = bounds.size.width > 0 && bounds.size.height > 0
+                && ((prevGraph == nil && state.graphSymbol != nil) || (prevGraph != nil && state.graphSymbol == nil))
+            let snapshot = canAnimate ? captureCanvasSnapshot() : nil
+
             stopAnimation()
             ignoreMomentum = true
             graphSymbol = state.graphSymbol
             center = state.center
             scale = clampScale(state.scale)
             applySceneUpdate()
+
+            if canAnimate {
+                if prevGraph == nil, let nextSym = state.graphSymbol {
+                    beginNeighborhoodTransition(
+                        direction: .atlasToGraph,
+                        symbolID: nextSym,
+                        atlasCenter: prevCenter,
+                        atlasScale: prevScale,
+                        graphCenter: center,
+                        graphScale: scale,
+                        snapshot: snapshot
+                    )
+                } else if let prevSym = prevGraph, state.graphSymbol == nil {
+                    beginNeighborhoodTransition(
+                        direction: .graphToAtlas,
+                        symbolID: prevSym,
+                        atlasCenter: center,
+                        atlasScale: scale,
+                        graphCenter: prevCenter,
+                        graphScale: prevScale,
+                        snapshot: snapshot
+                    )
+                }
+            }
             return
         }
         animateCamera(to: state.center, scale: state.scale)
@@ -648,8 +827,10 @@ final class Viewer: NSView {
     // MARK: - Canvas Input (called by AtlasSCNView only)
 
     fileprivate func handleScrollWheel(_ event: NSEvent) {
+        hoverInspector.clear()
         if event.momentumPhase.isEmpty {
             ignoreMomentum = false
+            transitionOverlay.cancel()
             stopAnimation()
         } else if ignoreMomentum {
             return
@@ -672,6 +853,8 @@ final class Viewer: NSView {
     }
 
     fileprivate func handleMagnify(_ event: NSEvent) {
+        hoverInspector.clear()
+        transitionOverlay.cancel()
         ignoreMomentum = true
         stopAnimation()
         let factor = max(0.1, 1.0 + event.magnification)
@@ -681,6 +864,7 @@ final class Viewer: NSView {
 
     fileprivate func handleSmartMagnify(_ event: NSEvent) {
         flushPendingSceneUpdate()
+        transitionOverlay.cancel()
         let loc = convert(event.locationInWindow, from: nil)
         let world = screenToWorld(loc)
         let nearReading = abs(scale - Self.readingScale) / Self.readingScale < 0.2
@@ -700,11 +884,33 @@ final class Viewer: NSView {
     }
 
     func handleDragDelta(_ delta: CGPoint) {
+        hoverInspector.clear()
+        transitionOverlay.cancel()
         ignoreMomentum = true
         stopAnimation()
         center.x -= delta.x / scale
         center.y -= delta.y / scale
         scheduleCoalescedSceneUpdate()
+    }
+
+    func handleHover(at viewPoint: CGPoint) {
+        guard animation == nil, !transitionOverlay.isActive, !hudView.frame.contains(viewPoint) else {
+            hoverInspector.clear()
+            return
+        }
+        flushPendingSceneUpdate()
+        let world = screenToWorld(viewPoint)
+        let info = atlasScene.hoverInfo(at: world, graphSymbol: graphSymbol)
+        hoverInspector.update(
+            info: info,
+            cursorPoint: viewPoint,
+            worldToScreen: { [weak self] in self?.worldToScreen($0) ?? .zero },
+            avoidRect: hudView.frame
+        )
+    }
+
+    func clearHover() {
+        hoverInspector.clear()
     }
 
     func handleClick(at viewPoint: CGPoint) {
@@ -719,6 +925,32 @@ private final class AtlasSCNView: SCNView {
     private var dragStart: CGPoint?
     private var lastDragPoint: CGPoint?
     private var didDrag = false
+    private var hoverTrackingArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard dragStart == nil else { return }
+        let loc = convert(event.locationInWindow, from: nil)
+        owner?.handleHover(at: loc)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        owner?.clearHover()
+    }
 
     override func scrollWheel(with event: NSEvent) {
         owner?.handleScrollWheel(event)
