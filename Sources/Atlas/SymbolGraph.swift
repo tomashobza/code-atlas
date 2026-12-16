@@ -381,6 +381,116 @@ struct SymbolGraphIndex {
             bounds: layout.bounds.insetBy(dx: -64, dy: -64), posBySymbol: posBySymbol)
     }
 
+    static let collapsedFlowLines = 14
+
+    private struct FlowHop: Decodable {
+        let file: String
+        let worker: String
+        let name: String
+        let via: String
+        let start: Int
+        let end: Int
+        let line: Int
+    }
+
+    func flow(mode: String, expanded: Set<String> = []) -> SymbolNeighborhood? {
+        guard let path = ProcessInfo.processInfo.environment["ATLAS_FLOW"], !path.isEmpty,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let hops = try? JSONDecoder().decode([FlowHop].self, from: data),
+              !hops.isEmpty else {
+            return nil
+        }
+
+        var blocks: [AtlasSourceBlock?] = []
+        blocks.reserveCapacity(hops.count)
+        var folds: [SymbolGraphNode.Fold] = []
+        folds.reserveCapacity(hops.count)
+
+        for (i, hop) in hops.enumerated() {
+            guard !hop.file.isEmpty,
+                  let src = fileLines[hop.file],
+                  !src.isEmpty,
+                  hop.start >= 1,
+                  hop.end >= hop.start,
+                  hop.end <= src.count,
+                  hop.line >= hop.start,
+                  hop.line <= hop.end else {
+                return nil
+            }
+            let span = Self.boundedRangeAround(
+                target: hop.line, within: hop.start...hop.end, maxLines: Self.maxReferenceBlockLines)
+            guard let full = Self.makeSourceBlock(
+                file: hop.file, fileSrc: src, startLine: span.lowerBound,
+                endLine: span.upperBound, highlightLine: hop.line) else {
+                return nil
+            }
+            let (foldedBlock, fold) = Self.folded(
+                full, maxLines: Self.collapsedFlowLines, expanded: expanded.contains("flow:\(i)"))
+            blocks.append(withDiffMarks(foldedBlock))
+            folds.append(fold)
+        }
+
+        var sizes = blocks.map { Self.nodeSize(for: $0, isFocus: false) }
+        if mode == "lanes" {
+            // note: aligned right edges keep outgoing RPCs clear of wider siblings above them.
+            for column in Dictionary(grouping: hops.indices, by: { hops[$0].worker }).values {
+                let width = column.map { sizes[$0].width }.max() ?? 0
+                for i in column { sizes[i].width = width }
+            }
+        }
+        let frames = FlowLayout.frames(sizes, groups: hops.map(\.worker), mode: mode)
+        guard frames.count == hops.count else { return nil }
+
+        var nodes: [SymbolGraphNode] = []
+        nodes.reserveCapacity(hops.count)
+        var posBySymbol: [String: CGPoint] = [:]
+        var bounds = CGRect.null
+
+        for (i, hop) in hops.enumerated() {
+            let id = "flow:\(i)"
+            let frame = frames[i]
+            let subtitle = [hop.worker, hop.name].filter { !$0.isEmpty }.joined(separator: " · ")
+            var node = SymbolGraphNode(
+                id: id,
+                name: hop.name,
+                kind: hop.worker,
+                filePath: hop.file,
+                fileTag: Self.fileTagWithLine(hop.file, line: hop.line),
+                fileColor: SymbolGraphPalette.fileTagColor(hop.file),
+                kindColor: SymbolGraphPalette.fileTagColor(hop.worker),
+                role: .incoming,
+                frame: frame,
+                line: hop.line,
+                excerpt: sourceExcerpt(file: hop.file, line: hop.line, focusColumn: nil),
+                badgeText: hop.via.isEmpty ? nil : hop.via,
+                subtitle: subtitle.isEmpty ? nil : subtitle,
+                sourceBlock: blocks[i]
+            )
+            node.fold = folds[i]
+            nodes.append(node)
+            posBySymbol[id] = CGPoint(x: frame.midX, y: frame.midY)
+            bounds = bounds.union(frame)
+        }
+
+        var edges: [SymbolGraphEdge] = []
+        if nodes.count > 1 {
+            edges.reserveCapacity(nodes.count - 1)
+            for i in 0..<(nodes.count - 1) {
+                edges.append(Self.makeEdge(from: i, to: i + 1, weight: 1, nodes: nodes))
+            }
+        }
+
+        let paddedBounds = bounds.isNull ? .zero : bounds.insetBy(dx: -64, dy: -64)
+        return SymbolNeighborhood(
+            focusID: "atlas:flow:\(mode)",
+            focusName: "Flow (\(mode))",
+            nodes: nodes,
+            edges: edges,
+            bounds: paddedBounds,
+            posBySymbol: posBySymbol
+        )
+    }
+
     private func withDiffMarks(_ block: AtlasSourceBlock?) -> AtlasSourceBlock? {
         guard var block, let marks = fileMarks[block.file] else { return block }
         let lo = block.firstLine - 1
@@ -1562,57 +1672,101 @@ enum SymbolGraphRenderer {
         let backEndColor = SIMD4<Float>(0.96, 0.68, 0.42, 0.84)
 
         for edge in edges {
-            let a = nodes[edge.fromIndex].frame
-            let b = nodes[edge.toIndex].frame
-            let isBackward = b.minX <= a.maxX + 4
-
-            let p0 = CGPoint(x: a.maxX, y: a.midY)
-            let p3 = CGPoint(x: b.minX, y: b.midY)
-            let p1: CGPoint
-            let p2: CGPoint
-
-            if isBackward {
-                let lift: CGFloat = 68
-                p1 = CGPoint(x: p0.x + 64, y: max(p0.y, p3.y) + lift)
-                p2 = CGPoint(x: p3.x - 64, y: max(p0.y, p3.y) + lift)
-            } else {
-                let dx = max(48, (p3.x - p0.x) * 0.45)
-                p1 = CGPoint(x: p0.x + dx, y: p0.y)
-                p2 = CGPoint(x: p3.x - dx, y: p3.y)
-            }
+            let fromNode = nodes[edge.fromIndex]
+            let toNode = nodes[edge.toIndex]
+            let a = fromNode.frame
+            let b = toNode.frame
+            let isFlow = fromNode.id.hasPrefix("flow:") && toNode.id.hasPrefix("flow:")
 
             let halfW = width * (edge.weight > 1 ? 0.75 : 0.5)
-            let c0 = isBackward ? backStartColor : startColor
-            let c1 = isBackward ? backEndColor : endColor
+            let c0: SIMD4<Float>
+            let c1: SIMD4<Float>
+            var pts: [CGPoint] = []
 
+            if isFlow {
+                (c0, c1) = flowEdgeColors(via: toNode.badgeText)
+                let yA = flowHighlightY(for: fromNode)
+                let yB = flowHighlightY(for: toNode)
+
+                if b.minX > a.maxX + 4 {
+                    let p0 = CGPoint(x: a.maxX, y: yA)
+                    let p3 = CGPoint(x: b.minX, y: yB)
+                    let dx = max(48, (p3.x - p0.x) * 0.45)
+                    let p1 = CGPoint(x: p0.x + dx, y: p0.y)
+                    let p2 = CGPoint(x: p3.x - dx, y: p3.y)
+                    pts.reserveCapacity(segments + 1)
+                    for s in 0...segments {
+                        pts.append(cubicBezier(p0, p1, p2, p3, CGFloat(s) / CGFloat(segments)))
+                    }
+                } else if b.maxX < a.minX - 4 {
+                    let p0 = CGPoint(x: a.minX, y: yA)
+                    let p3 = CGPoint(x: b.maxX, y: yB)
+                    let dx = max(48, (p0.x - p3.x) * 0.45)
+                    let p1 = CGPoint(x: p0.x - dx, y: p0.y)
+                    let p2 = CGPoint(x: p3.x + dx, y: p3.y)
+                    pts.reserveCapacity(segments + 1)
+                    for s in 0...segments {
+                        pts.append(cubicBezier(p0, p1, p2, p3, CGFloat(s) / CGFloat(segments)))
+                    }
+                } else {
+                    pts = flowSameColumnElbow(from: a, yA: yA, to: b, yB: yB)
+                }
+            } else {
+                let isBackward = b.minX <= a.maxX + 4
+                let p0 = CGPoint(x: a.maxX, y: a.midY)
+                let p3 = CGPoint(x: b.minX, y: b.midY)
+                let p1: CGPoint
+                let p2: CGPoint
+
+                if isBackward {
+                    let lift: CGFloat = 68
+                    p1 = CGPoint(x: p0.x + 64, y: max(p0.y, p3.y) + lift)
+                    p2 = CGPoint(x: p3.x - 64, y: max(p0.y, p3.y) + lift)
+                } else {
+                    let dx = max(48, (p3.x - p0.x) * 0.45)
+                    p1 = CGPoint(x: p0.x + dx, y: p0.y)
+                    p2 = CGPoint(x: p3.x - dx, y: p3.y)
+                }
+
+                c0 = isBackward ? backStartColor : startColor
+                c1 = isBackward ? backEndColor : endColor
+
+                pts.reserveCapacity(segments + 1)
+                for s in 0...segments {
+                    pts.append(cubicBezier(p0, p1, p2, p3, CGFloat(s) / CGFloat(segments)))
+                }
+            }
+
+            guard pts.count >= 2 else { continue }
+            let lastIdx = pts.count - 1
             let arrowLen = max(7.0, width * 3.4)
             let arrowHalfW = max(3.6, width * 1.7)
 
-            var pts: [CGPoint] = []
-            pts.reserveCapacity(segments + 1)
-            for s in 0...segments {
-                let t = CGFloat(s) / CGFloat(segments)
-                pts.append(cubicBezier(p0, p1, p2, p3, t))
-            }
-
-            let tip = pts[segments]
-            let prev = pts[segments - 1]
+            let tip = pts[lastIdx]
+            let prev = pts[lastIdx - 1]
             let dirX = tip.x - prev.x
             let dirY = tip.y - prev.y
             let dirLen = max(1e-4, hypot(dirX, dirY))
             let ux = dirX / dirLen
             let uy = dirY / dirLen
             let arrowBase = CGPoint(x: tip.x - ux * arrowLen, y: tip.y - uy * arrowLen)
-            pts[segments] = arrowBase
+            pts[lastIdx] = arrowBase
+
+            var cumLen: [CGFloat] = [0]
+            cumLen.reserveCapacity(pts.count)
+            for s in 1..<pts.count {
+                cumLen.append(cumLen[s - 1] + hypot(pts[s].x - pts[s - 1].x, pts[s].y - pts[s - 1].y))
+            }
+            let totalLen = max(1e-4, cumLen[lastIdx])
 
             let baseVert = UInt32(vertices.count)
-            for s in 0...segments {
-                let t = Float(s) / Float(segments)
+            for s in 0...lastIdx {
+                let t = Float(cumLen[s] / totalLen)
                 let col = c0 * (1 - t) + c1 * t
 
                 let pt = pts[s]
                 let prevPt = pts[max(0, s - 1)]
-                let nextPt = pts[min(segments, s + 1)]
+                let nextPt = pts[min(lastIdx, s + 1)]
                 let tx = nextPt.x - prevPt.x
                 let ty = nextPt.y - prevPt.y
                 let tLen = max(1e-4, hypot(tx, ty))
@@ -1624,7 +1778,7 @@ enum SymbolGraphRenderer {
                 colors.append(col)
                 colors.append(col)
 
-                if s < segments {
+                if s < lastIdx {
                     let i0 = baseVert + UInt32(s * 2)
                     let i1 = i0 + 1
                     let i2 = i0 + 2
@@ -1644,6 +1798,79 @@ enum SymbolGraphRenderer {
         }
 
         return makeColoredTrianglesGeometry(vertices: vertices, colors: colors, indices: triIndices)
+    }
+
+    private static func flowHighlightY(for node: SymbolGraphNode) -> CGFloat {
+        if let block = node.sourceBlock {
+            let layout = ContextualSourceSheetLayout(
+                frameSize: node.frame.size,
+                firstLine: block.firstLine,
+                lineCount: block.lines.count,
+                highlightLine: block.highlightLine
+            )
+            if let rect = layout.highlightRect {
+                return node.frame.minY + rect.midY
+            }
+        }
+        return node.frame.midY
+    }
+
+    private static func flowEdgeColors(via: String?) -> (SIMD4<Float>, SIMD4<Float>) {
+        switch via?.lowercased() {
+        case "rpc":
+            return (SIMD4<Float>(0.10, 0.78, 0.98, 0.62), SIMD4<Float>(0.30, 0.96, 1.00, 0.98))
+        case "scheduled":
+            return (SIMD4<Float>(0.58, 0.36, 0.96, 0.62), SIMD4<Float>(0.78, 0.58, 1.00, 0.98))
+        default:
+            return (SIMD4<Float>(0.48, 0.62, 0.78, 0.50), SIMD4<Float>(0.68, 0.82, 0.94, 0.90))
+        }
+    }
+
+    private static func flowSameColumnElbow(from a: CGRect, yA: CGFloat, to b: CGRect, yB: CGFloat) -> [CGPoint] {
+        // note: gutter clears both cards' right edges and stays well inside FlowLayout.xGap (140)
+        let gutter: CGFloat = 32
+        let gutterX = max(a.maxX, b.maxX) + gutter
+        let start = CGPoint(x: a.maxX, y: yA)
+        let end = CGPoint(x: b.maxX, y: yB)
+        let dy = yB - yA
+        let r = min(12, abs(dy) * 0.4)
+
+        guard r > 0.5 else {
+            return [start, CGPoint(x: gutterX, y: yA), end]
+        }
+
+        let sgn: CGFloat = dy >= 0 ? 1 : -1
+        let cornerSteps = 4
+        var pts: [CGPoint] = [start, CGPoint(x: gutterX - r, y: yA)]
+        pts.reserveCapacity(cornerSteps * 2 + 4)
+
+        let c1Start = CGPoint(x: gutterX - r, y: yA)
+        let c1Ctrl = CGPoint(x: gutterX, y: yA)
+        let c1End = CGPoint(x: gutterX, y: yA + sgn * r)
+        for k in 1...cornerSteps {
+            pts.append(quadBezier(c1Start, c1Ctrl, c1End, CGFloat(k) / CGFloat(cornerSteps)))
+        }
+
+        let c2Start = CGPoint(x: gutterX, y: yB - sgn * r)
+        if abs(c2Start.y - c1End.y) > 0.5 {
+            pts.append(c2Start)
+        }
+
+        let c2Ctrl = CGPoint(x: gutterX, y: yB)
+        let c2End = CGPoint(x: gutterX - r, y: yB)
+        for k in 1...cornerSteps {
+            pts.append(quadBezier(c2Start, c2Ctrl, c2End, CGFloat(k) / CGFloat(cornerSteps)))
+        }
+
+        pts.append(end)
+        return pts
+    }
+
+    private static func quadBezier(_ p0: CGPoint, _ p1: CGPoint, _ p2: CGPoint, _ t: CGFloat) -> CGPoint {
+        let u = 1 - t
+        let x = u * u * p0.x + 2 * u * t * p1.x + t * t * p2.x
+        let y = u * u * p0.y + 2 * u * t * p1.y + t * t * p2.y
+        return CGPoint(x: x, y: y)
     }
 
     private static func makeColoredTrianglesGeometry(

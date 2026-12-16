@@ -31,6 +31,18 @@ Pass any repository or subdirectory. The launcher installs the pinned parser dep
 
 Edges are static references, not runtime traces. Reads, writes, calls, callbacks, top-level uses and many relative imports resolve. There is no type checker, so `receiver.member` on a receiver of unknown type is matched by member name when at most 8 classes declare that name; those sites are labelled `name match` and listed after exact references. Very common member names (`get`, `map`, `then`, ...), dynamic dispatch and TS path aliases are not resolved. Unparseable files, dependencies, generated directories and declarations are skipped. The current glyph atlas targets printable ASCII; lines past the map's 96-column budget and non-ASCII glyphs are not faithfully displayed. Use the source file for exact text.
 
+## Request layout experiment
+
+`ATLAS_FLOW=/absolute/path/to/route.json ./atlas <repo>` opens a hand-picked path through a full index. `1` lays it out in a row, `2` zigzags, `3` groups by worker (default). Click code to zoom, `E` to unfold, `F` to toggle. Cyan arrows cross RPC boundaries; violet marks scheduled work.
+
+The route is an ordered JSON array, not an automatically discovered trace. Each entry selects a source span and highlights the outgoing operation (or the destination on the last hop):
+
+```json
+[{"file":"src/api.ts","worker":"api","name":"Api.create","via":"Entry","start":10,"end":30,"line":18}]
+```
+
+Use repository-relative paths and inclusive 1-based lines. `via` describes the incoming edge, e.g. `RPC` or `Scheduled`. Keep the route tied to the indexed revision: invalid spans are rejected but shifted lines can still be in bounds.
+
 ## Check it
 
 ```sh

@@ -315,12 +315,17 @@ final class AtlasScene {
         }
 
         evictCacheIfNeeded()
+        let flowOpacity: CGFloat = transition.map { Self.smoothstep(0.6, 1, $0.progress) } ?? 1
         updateMapLabels(
             visibleRect: labelRect,
             center: labelCenter,
             scale: labelScale,
             viewport: CGSize(width: safeW, height: safeH),
-            graph: isGraph && transition == nil
+            graph: isGraph && transition == nil,
+            graphSymbol: graphSymbol,
+            flowCenter: center,
+            flowScale: safeScale,
+            flowOpacity: flowOpacity
         )
     }
 
@@ -741,7 +746,10 @@ final class AtlasScene {
             return cached
         }
         let built: SymbolNeighborhood?
-        if symbolID == SymbolGraphIndex.reviewMapID {
+        if symbolID.hasPrefix("atlas:flow:") {
+            built = symbolGraph.flow(
+                mode: String(symbolID.dropFirst("atlas:flow:".count)), expanded: expandedGraphNodes)
+        } else if symbolID == SymbolGraphIndex.reviewMapID {
             built = symbolGraph.reviewMap(
                 steps: reviewMapState.steps, current: reviewMapState.current, visited: reviewMapState.visited)
         } else {
@@ -930,6 +938,7 @@ final class AtlasScene {
                                 ? nodeData.badgeText : Self.joinTags(nodeData.badgeText, nodeData.foldLabel),
                             subtitle: nodeData.role == .focus
                                 ? Self.joinTags(nodeData.subtitle, nodeData.foldLabel) : nodeData.subtitle,
+                            flowTitle: symbolID.hasPrefix("atlas:flow:") ? nodeData.subtitle : nil,
                             stripMaterial: self.graphStripMaterial,
                             glyphMaterial: self.graphGlyphMaterial
                         )
@@ -1749,7 +1758,11 @@ private extension AtlasScene {
         center: CGPoint,
         scale: CGFloat,
         viewport: CGSize,
-        graph: Bool
+        graph: Bool,
+        graphSymbol: String?,
+        flowCenter: CGPoint,
+        flowScale: CGFloat,
+        flowOpacity: CGFloat
     ) {
         let overlay: MapLabelsOverlay
         if let existing = mapLabels {
@@ -1791,7 +1804,7 @@ private extension AtlasScene {
                     symbols: symInputs
                 )
             }
-            overlay = MapLabelsOverlay(parentNode: atlasRoot, dirs: dirInputs, files: fileInputs)
+            overlay = MapLabelsOverlay(parentNode: atlasRoot, flowParentNode: graphRoot, dirs: dirInputs, files: fileInputs)
             mapLabels = overlay
         }
 
@@ -1806,5 +1819,18 @@ private extension AtlasScene {
             viewport: viewport,
             graph: graph
         )
+
+        if let graphSymbol, graphSymbol.hasPrefix("atlas:flow:"), let flowGraph = neighborhood(for: graphSymbol) {
+            overlay.updateFlow(
+                nodes: flowGraph.nodes,
+                mode: String(graphSymbol.dropFirst("atlas:flow:".count)),
+                center: flowCenter,
+                scale: flowScale,
+                viewport: viewport,
+                opacity: flowOpacity
+            )
+        } else {
+            overlay.hideFlow()
+        }
     }
 }

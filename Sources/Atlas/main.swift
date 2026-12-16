@@ -31,9 +31,14 @@ window.title = isDiff
     ? "Code Atlas · diff · \(index.files.count) changed files"
     : "Code Atlas · \(index.files.count) files · \(index.calls.count) call sites"
 window.contentMinSize = NSSize(width: 580, height: 360)
-window.contentView = Viewer(index: index)
+let viewer = Viewer(index: index)
+window.contentView = viewer
 window.isReleasedWhenClosed = false
 window.center()
 window.makeKeyAndOrderFront(nil)
+if Viewer.isFlowEnabled && !isDiff {
+    viewer.layoutSubtreeIfNeeded()
+    viewer.toggleFlow()
+}
 app.activate(ignoringOtherApps: true)
 app.run()

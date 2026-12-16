@@ -29,7 +29,14 @@ final class Viewer: NSView {
     private static let maxScale: CGFloat = 8.0
     private static let minGestureUpdateInterval: CFTimeInterval = 1.0 / 120.0
     private static let busyIndicatorDelay: CFTimeInterval = 0.1
+    private static let flowPrefix = "atlas:flow:"
     fileprivate static let clickThreshold: CGFloat = 4.0
+
+    static var isFlowEnabled: Bool {
+        guard let raw = ProcessInfo.processInfo.environment["ATLAS_FLOW"] else { return false }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && trimmed != "0" && trimmed.lowercased() != "false"
+    }
 
     private let fullIndex: AtlasIndex
     private var filteredIndex: AtlasIndex
@@ -563,6 +570,7 @@ final class Viewer: NSView {
     }
 
     var isReviewMapOpen: Bool { graphSymbol == SymbolGraphIndex.reviewMapID }
+    var isFlowOpen: Bool { graphSymbol?.hasPrefix(Self.flowPrefix) == true }
 
     /// Shows or leaves the map of the whole change.
     func toggleReviewMap() {
@@ -572,6 +580,40 @@ final class Viewer: NSView {
             syncReviewMap()
             openSymbolGraph(for: SymbolGraphIndex.reviewMapID)
         }
+    }
+
+    func toggleFlow() {
+        if isFlowOpen {
+            exitSymbolGraph()
+        } else {
+            openSymbolGraph(for: "atlas:flow:lanes")
+        }
+    }
+
+    private func switchFlow(to symbolID: String) {
+        guard graphSymbol != symbolID else { return }
+        openSymbolGraph(for: symbolID)
+    }
+
+    private func focusFlowNode(_ id: String, in symbolID: String) {
+        guard let node = atlasScene.symbolNeighborhood(for: symbolID)?.nodes.first(where: { $0.id == id }) else {
+            return
+        }
+        let frame = node.frame
+        let targetScale = clampScale(max(scale, Self.readingScale))
+        let viewW = bounds.width > 0 ? bounds.width / targetScale : frame.width
+        let centerX = frame.width <= viewW ? frame.midX : frame.minX + viewW / 2 - 24 / targetScale
+        let centerY: CGFloat
+        if let block = node.sourceBlock {
+            let layout = ContextualSourceSheetLayout(
+                frameSize: frame.size, firstLine: block.firstLine,
+                lineCount: block.lines.count, highlightLine: block.highlightLine)
+            centerY = layout.highlightRect.map { frame.minY + $0.midY } ?? frame.midY
+        } else {
+            centerY = frame.midY
+        }
+        pushJumpOrigin()
+        animateCamera(to: CGPoint(x: centerX, y: centerY), scale: targetScale)
     }
 
     private func clampScale(_ value: CGFloat) -> CGFloat {
@@ -837,6 +879,11 @@ final class Viewer: NSView {
         case .graphNode(let id) where isReviewMapOpen:
             if let target = reviewSteps.firstIndex(where: { $0.id == id }) { goToReviewStep(target) }
 
+        case .graphNode(let id) where isFlowOpen:
+            if let activeSym = graphSymbol {
+                focusFlowNode(id, in: activeSym)
+            }
+
         case .graphNode(let id):
             if let sourcePos = atlasScene.position(of: id, graphSymbol: nil), let prevSym = graphSymbol {
                 let prevCenter = center
@@ -1009,6 +1056,18 @@ final class Viewer: NSView {
                 return true
             case "m" where !reviewSteps.isEmpty:
                 toggleReviewMap()
+                return true
+            case "f" where Self.isFlowEnabled && filteredIndex.review == nil:
+                toggleFlow()
+                return true
+            case "1" where isFlowOpen && flags.isEmpty:
+                switchFlow(to: "atlas:flow:row")
+                return true
+            case "2" where isFlowOpen && flags.isEmpty:
+                switchFlow(to: "atlas:flow:snake")
+                return true
+            case "3" where isFlowOpen && flags.isEmpty:
+                switchFlow(to: "atlas:flow:lanes")
                 return true
             case "e" where graphSymbol != nil:
                 if flags == .shift { toggleAllFolds() } else { toggleFoldUnderPointer() }

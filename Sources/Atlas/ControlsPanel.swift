@@ -391,7 +391,7 @@ final class ControlsPanelView: NSVisualEffectView {
         let helpTitle = Self.makeSectionHeader("CONTROLS")
         drawerContainer.addArrangedSubview(helpTitle)
 
-        let shortcuts: [(String, String)] = [
+        var shortcuts: [(String, String)] = [
             ("Pan", "Drag / 2-finger scroll"),
             ("Zoom", "Pinch / ⌘Scroll / + −"),
             ("Fit / 100%", "0 / 1"),
@@ -401,6 +401,9 @@ final class ControlsPanelView: NSVisualEffectView {
             ("History", "⌃O / ⌃I  or  ⌘[ / ⌘]"),
             ("Toggle panel", "?"),
         ]
+        if Viewer.isFlowEnabled {
+            shortcuts.insert(("Flow", "F toggle / 1 2 3 layout"), at: 6)
+        }
 
         let helpStack = NSStackView(views: [])
         helpStack.orientation = .vertical

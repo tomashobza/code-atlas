@@ -99,6 +99,8 @@ final class MapLabelsOverlay {
         case file(Int)
         case symbol(Int, Int)
         case sticky(Int, Int?)
+        case flowGroup(Int, String, Int)
+        case flowNode(Int, String, String?)
     }
 
     private enum Tier {
@@ -203,6 +205,7 @@ final class MapLabelsOverlay {
     // MARK: - State
 
     private let rootNode: SCNNode
+    private let flowRootNode: SCNNode?
     private let dirs: [DirEntry]
     private let files: [FileEntry]
 
@@ -213,6 +216,7 @@ final class MapLabelsOverlay {
     private var cacheClock: UInt64 = 0
     private var totalCacheBytes: Int = 0
     private var activeKeys = Set<LabelKey>()
+    private var activeFlowKeys = Set<LabelKey>()
     private var placedHits: [PlacedLabelHit] = []
 
     // Diagnostics for verification
@@ -236,11 +240,19 @@ final class MapLabelsOverlay {
 
     // MARK: - Init
 
-    init(parentNode: SCNNode, dirs: [DirInput], files: [FileInput]) {
+    init(parentNode: SCNNode, flowParentNode: SCNNode? = nil, dirs: [DirInput], files: [FileInput]) {
         let container = SCNNode()
         container.name = "mapLabelsRoot"
         parentNode.addChildNode(container)
         self.rootNode = container
+
+        self.flowRootNode = flowParentNode.map { parent in
+            let node = SCNNode()
+            node.name = "flowLabelsRoot"
+            node.isHidden = true
+            parent.addChildNode(node)
+            return node
+        }
 
         // Compute deterministic landmark priorities once (never camera-dependent so panning stays stable)
         var rawDirScores: [(DirInput, Double)] = []
@@ -815,6 +827,186 @@ final class MapLabelsOverlay {
         evictCacheIfNeeded()
     }
 
+    // MARK: - Flow Graph Low-Zoom Pills
+
+    func hideFlow() {
+        guard let flowRootNode else { return }
+        flowRootNode.isHidden = true
+        for key in activeFlowKeys {
+            labelCache[key]?.node.removeFromParentNode()
+        }
+        activeFlowKeys.removeAll(keepingCapacity: true)
+    }
+
+    func updateFlow(
+        nodes: [SymbolGraphNode],
+        mode: String,
+        center: CGPoint,
+        scale: CGFloat,
+        viewport: CGSize,
+        opacity: CGFloat = 1.0
+    ) {
+        let safeScale = max(scale, 1e-4)
+        let baseAlpha = (1.0 - Self.smoothstep(safeScale, edge0: 0.65, edge1: 0.88)) * opacity
+        guard let flowRootNode, !nodes.isEmpty, viewport.width > 0, viewport.height > 0, baseAlpha > 0.02 else {
+            hideFlow()
+            return
+        }
+
+        flowRootNode.isHidden = false
+        let invScale = Double(1.0 / safeScale)
+        let screenBounds = CGRect(origin: .zero, size: viewport)
+        var placedRects: [CGRect] = []
+        var nextActive = Set<LabelKey>()
+
+        func screenRect(center world: CGPoint, size: CGSize) -> CGRect {
+            CGRect(
+                x: viewport.width * 0.5 + (world.x - center.x) * safeScale - size.width * 0.5,
+                y: viewport.height * 0.5 + (world.y - center.y) * safeScale - size.height * 0.5,
+                width: size.width,
+                height: size.height
+            )
+        }
+
+        func canPlace(_ sr: CGRect) -> Bool {
+            sr.intersects(screenBounds) && !placedRects.contains { $0.intersects(sr.insetBy(dx: -4, dy: -2)) }
+        }
+
+        func coversAnySheet(center world: CGPoint, size: CGSize) -> Bool {
+            let wr = CGRect(
+                x: world.x - (size.width * 0.5 + 2) / safeScale,
+                y: world.y - (size.height * 0.5 + 2) / safeScale,
+                width: (size.width + 4) / safeScale,
+                height: (size.height + 4) / safeScale
+            )
+            return nodes.contains { $0.frame.intersects(wr) }
+        }
+
+        func commit(
+            key: LabelKey,
+            worldCenter: CGPoint,
+            sr: CGRect,
+            alpha: CGFloat,
+            z: Double,
+            order: Int,
+            create: () -> CachedLabel
+        ) {
+            placedRects.append(sr)
+            nextActive.insert(key)
+            let node = cachedLabel(for: key, create: create).node
+            node.position = SCNVector3(Double(worldCenter.x), Double(worldCenter.y), z)
+            node.scale = SCNVector3(invScale, invScale, 1.0)
+            node.opacity = alpha
+            node.renderingOrder = order
+            if node.parent == nil { flowRootNode.addChildNode(node) }
+        }
+
+        // 1. Worker group pills: one per lane column in "lanes", or per contiguous worker run otherwise
+        var groups: [(worker: String, count: Int, frame: CGRect)] = []
+        var indexByWorker: [String: Int] = [:]
+        for node in nodes {
+            let worker = node.kind.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !worker.isEmpty else { continue }
+            let matchIdx = mode == "lanes"
+                ? indexByWorker[worker]
+                : (groups.last?.worker == worker ? groups.count - 1 : nil)
+            if let gIdx = matchIdx {
+                groups[gIdx].count += 1
+                groups[gIdx].frame = groups[gIdx].frame.union(node.frame)
+            } else {
+                indexByWorker[worker] = groups.count
+                groups.append((worker, 1, node.frame))
+            }
+        }
+
+        for (gIdx, group) in groups.enumerated() {
+            let displayWorker = Self.truncateTail(group.worker, maxChars: 28)
+            let countSuffix = group.count > 1 ? "\(group.count)" : ""
+            let sizePts = Self.measureFlowGroupSize(text: displayWorker, countSuffix: countSuffix)
+            let anchorX = group.frame.width * safeScale >= sizePts.width
+                ? group.frame.minX + (sizePts.width * 0.5) / safeScale
+                : group.frame.midX
+            let gapY = (sizePts.height * 0.5 + 6.0) / safeScale
+            let gapX = (sizePts.width * 0.5 + 8.0) / safeScale
+            let topAlignedY = group.frame.maxY - (sizePts.height * 0.5) / safeScale
+            let candidates = [
+                CGPoint(x: anchorX, y: group.frame.maxY + gapY),
+                CGPoint(x: anchorX, y: group.frame.minY - gapY),
+                CGPoint(x: group.frame.maxX + gapX, y: topAlignedY),
+                CGPoint(x: group.frame.minX - gapX, y: topAlignedY),
+            ]
+            guard let chosen = candidates.first(where: {
+                !coversAnySheet(center: $0, size: sizePts) && canPlace(screenRect(center: $0, size: sizePts))
+            }) else { continue }
+            commit(
+                key: .flowGroup(gIdx, displayWorker, group.count),
+                worldCenter: chosen,
+                sr: screenRect(center: chosen, size: sizePts),
+                alpha: baseAlpha,
+                z: 0.09,
+                order: 62
+            ) {
+                Self.makeDirectoryLabel(
+                    text: displayWorker, countSuffix: countSuffix, isLandmark: true, sizePts: sizePts, showIcon: false
+                )
+            }
+        }
+
+        // 2. Numbered method pills, prioritizing the incoming via badge
+        for (idx, node) in nodes.enumerated() {
+            let sheetScreenW = node.frame.width * safeScale
+            guard sheetScreenW >= 28, node.frame.height * safeScale >= 10 else { continue }
+            let alpha = (0.55 + 0.45 * Self.smoothstep(sheetScreenW, edge0: 28, edge1: 56)) * baseAlpha
+            guard alpha > 0.04 else { continue }
+
+            let trimmed = node.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let shortName = trimmed.split(separator: ".").last.map(String.init) ?? node.fileTag
+            let fullText = "\(idx + 1). \(Self.truncateTail(shortName, maxChars: 22))"
+            let compactText = "\(idx + 1). \(Self.truncateTail(shortName, maxChars: 12))"
+            let incomingBadge = node.badgeText?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let badge = (incomingBadge?.isEmpty == false) ? incomingBadge : nil
+
+            let attempts: [(text: String, badge: String?)] = badge.map {
+                compactText == fullText ? [(fullText, $0), (fullText, nil)] : [(fullText, $0), (compactText, $0), (fullText, nil)]
+            } ?? [(fullText, nil)]
+
+            for attempt in attempts {
+                let sizePts = Self.estimateFileHeaderSize(text: attempt.text, badgeText: attempt.badge)
+                let x = sheetScreenW >= sizePts.width
+                    ? node.frame.minX + (sizePts.width * 0.5) / safeScale
+                    : node.frame.midX
+                let worldCenter = CGPoint(x: x, y: node.frame.maxY - (sizePts.height * 0.5) / safeScale)
+                let sr = screenRect(center: worldCenter, size: sizePts)
+                guard canPlace(sr) else { continue }
+
+                let accent = Self.flowBadgeAccent(attempt.badge ?? badge, fallback: node.kindColor)
+                commit(
+                    key: .flowNode(idx, attempt.text, attempt.badge),
+                    worldCenter: worldCenter,
+                    sr: sr,
+                    alpha: alpha,
+                    z: 0.08,
+                    order: 60
+                ) {
+                    Self.makeFileHeaderLabel(
+                        text: attempt.text,
+                        badgeText: attempt.badge,
+                        textColor: Self.fileBaseColor,
+                        accentColor: accent,
+                        sizePts: sizePts
+                    )
+                }
+                break
+            }
+        }
+
+        for oldKey in activeFlowKeys where !nextActive.contains(oldKey) {
+            labelCache[oldKey]?.node.removeFromParentNode()
+        }
+        activeFlowKeys = nextActive
+        evictCacheIfNeeded()
+    }
+
     // MARK: - Focus Resolution
 
     private func resolveFocus(
@@ -889,7 +1081,7 @@ final class MapLabelsOverlay {
     private func evictCacheIfNeeded() {
         guard labelCache.count > Self.maxCachedLabels || totalCacheBytes > Self.maxCacheBytes else { return }
         let evictable = labelCache.keys
-            .filter { !activeKeys.contains($0) }
+            .filter { !activeKeys.contains($0) && !activeFlowKeys.contains($0) }
             .sorted { (cacheOrder[$0] ?? 0) < (cacheOrder[$1] ?? 0) }
         for key in evictable {
             guard labelCache.count > Self.maxCachedLabels || totalCacheBytes > Self.maxCacheBytes else { break }
@@ -973,11 +1165,33 @@ final class MapLabelsOverlay {
         return CachedLabel(node: node, sizePts: sizePts, bytes: bytes)
     }
 
+    private static func measureFlowGroupSize(text: String, countSuffix: String) -> CGSize {
+        let textSize = (text as NSString).size(withAttributes: [.font: dirLandmarkFont])
+        let countW: CGFloat = countSuffix.isEmpty
+            ? 0
+            : ceil((" · \(countSuffix)" as NSString).size(withAttributes: [.font: dirCountFont]).width)
+        return CGSize(
+            width: dirPadLeft + ceil(textSize.width) + countW + dirPadRight,
+            height: ceil(max(textSize.height, 12)) + dirPadY * 2
+        )
+    }
+
+    private static func flowBadgeAccent(_ badge: String?, fallback: NSColor) -> NSColor {
+        switch badge?.lowercased() {
+        case "entry": return NSColor(srgbRed: 0.99, green: 0.78, blue: 0.30, alpha: 1.0)
+        case "rpc": return NSColor(srgbRed: 0.30, green: 0.72, blue: 0.99, alpha: 1.0)
+        case "scheduled": return NSColor(srgbRed: 0.72, green: 0.52, blue: 0.98, alpha: 1.0)
+        case "local": return NSColor(srgbRed: 0.34, green: 0.80, blue: 0.54, alpha: 1.0)
+        default: return fallback
+        }
+    }
+
     private static func makeDirectoryLabel(
         text: String,
         countSuffix: String,
         isLandmark: Bool,
-        sizePts: CGSize
+        sizePts: CGSize,
+        showIcon: Bool = true
     ) -> CachedLabel {
         let font = isLandmark ? dirLandmarkFont : dirFont
         let textColor = isLandmark ? dirLandmarkColor : dirSecondaryColor
@@ -1000,33 +1214,37 @@ final class MapLabelsOverlay {
             ctx.strokePath()
             ctx.restoreGState()
 
-            // Crisp vector folder icon
-            let iconX = dirPadLeft
-            let iconY = (sizePts.height - 9.5) * 0.5
-            let folderPath = CGMutablePath()
-            folderPath.move(to: CGPoint(x: iconX, y: iconY + 1.5))
-            folderPath.addLine(to: CGPoint(x: iconX + 4.5, y: iconY + 1.5))
-            folderPath.addLine(to: CGPoint(x: iconX + 6.0, y: iconY + 3.0))
-            folderPath.addLine(to: CGPoint(x: iconX + 11.5, y: iconY + 3.0))
-            folderPath.addLine(to: CGPoint(x: iconX + 11.5, y: iconY + 9.5))
-            folderPath.addLine(to: CGPoint(x: iconX, y: iconY + 9.5))
-            folderPath.closeSubpath()
-            ctx.setFillColor(dirIconColor.withAlphaComponent(isLandmark ? 0.95 : 0.72).cgColor)
-            ctx.addPath(folderPath)
-            ctx.fillPath()
+            if showIcon {
+                // Crisp vector folder icon
+                let iconX = dirPadLeft
+                let iconY = (sizePts.height - 9.5) * 0.5
+                let folderPath = CGMutablePath()
+                folderPath.move(to: CGPoint(x: iconX, y: iconY + 1.5))
+                folderPath.addLine(to: CGPoint(x: iconX + 4.5, y: iconY + 1.5))
+                folderPath.addLine(to: CGPoint(x: iconX + 6.0, y: iconY + 3.0))
+                folderPath.addLine(to: CGPoint(x: iconX + 11.5, y: iconY + 3.0))
+                folderPath.addLine(to: CGPoint(x: iconX + 11.5, y: iconY + 9.5))
+                folderPath.addLine(to: CGPoint(x: iconX, y: iconY + 9.5))
+                folderPath.closeSubpath()
+                ctx.setFillColor(dirIconColor.withAlphaComponent(isLandmark ? 0.95 : 0.72).cgColor)
+                ctx.addPath(folderPath)
+                ctx.fillPath()
+            }
 
             let nsText = text as NSString
             let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: textColor]
             let measured = nsText.size(withAttributes: attrs)
-            let textX = dirPadLeft + dirIconWidth + 5
+            let textX = showIcon ? (dirPadLeft + dirIconWidth + 5) : dirPadLeft
             let textY = max(0, (sizePts.height - measured.height) * 0.5)
             nsText.draw(at: NSPoint(x: textX, y: textY), withAttributes: attrs)
 
-            let nsCount = " · \(countSuffix)" as NSString
-            let countAttrs: [NSAttributedString.Key: Any] = [.font: dirCountFont, .foregroundColor: dirCountColor]
-            let countMeasured = nsCount.size(withAttributes: countAttrs)
-            let countY = max(0, (sizePts.height - countMeasured.height) * 0.5 + 0.5)
-            nsCount.draw(at: NSPoint(x: textX + measured.width, y: countY), withAttributes: countAttrs)
+            if !countSuffix.isEmpty {
+                let nsCount = " · \(countSuffix)" as NSString
+                let countAttrs: [NSAttributedString.Key: Any] = [.font: dirCountFont, .foregroundColor: dirCountColor]
+                let countMeasured = nsCount.size(withAttributes: countAttrs)
+                let countY = max(0, (sizePts.height - countMeasured.height) * 0.5 + 0.5)
+                nsCount.draw(at: NSPoint(x: textX + measured.width, y: countY), withAttributes: countAttrs)
+            }
         }
         return makePlaneLabel(image: image, sizePts: sizePts)
     }

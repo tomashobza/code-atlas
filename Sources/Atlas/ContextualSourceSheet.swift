@@ -121,6 +121,7 @@ enum ContextualSourceSheetRenderer {
         source: AtlasSourceBlock,
         badgeText: String?,
         subtitle: String?,
+        flowTitle: String? = nil,
         stripMaterial: SCNMaterial,
         glyphMaterial: SCNMaterial
     ) -> (node: SCNNode, bufferBytes: Int) {
@@ -181,7 +182,7 @@ enum ContextualSourceSheetRenderer {
         if let header = buildHeaderNode(
             layout: layout,
             role: role,
-            label: headerLabel(file: source.file, highlightLine: source.highlightLine),
+            label: (flowTitle.map { $0 + "  ·  " } ?? "") + headerLabel(file: source.file, highlightLine: source.highlightLine),
             rightTag: rightTag
         ) {
             header.node.name = headerNodeName
