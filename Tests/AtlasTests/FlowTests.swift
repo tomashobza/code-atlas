@@ -1,4 +1,5 @@
 import Foundation
+import SceneKit
 import Testing
 @testable import Atlas
 
@@ -119,6 +120,31 @@ struct FlowTests {
             #expect(expandedHop0.sourceBlock?.firstLine == 1)
             #expect(expandedHop0.sourceBlock?.highlightLine == 20)
             #expect(expandedHop0.frame.height > hop0.frame.height)
+
+            // Scene edge geometry must rebuild on expand and again on collapse.
+            let index = AtlasIndex(
+                files: [
+                    AtlasFile(path: "src/gateway.ts", lines: (1...30).map { "  const g\($0) = step\($0)();" }, symbols: []),
+                    AtlasFile(path: "src/engine.ts", lines: (1...10).map { "  const e\($0) = run\($0)();" }, symbols: []),
+                ],
+                calls: []
+            )
+            let scene = AtlasScene(index: index)
+            let viewport = CGSize(width: 1200, height: 800)
+            let edgesNode = scene.scene.rootNode
+                .childNode(withName: "graphRoot", recursively: false)!
+                .childNodes.first { abs($0.position.z - 0.01) < 0.001 }!
+            scene.update(center: .zero, scale: 0.5, viewport: viewport, graphSymbol: "atlas:flow:lanes")
+            let collapsedGeom = edgesNode.geometry
+            scene.expandedGraphNodes.insert("flow:0")
+            scene.update(center: .zero, scale: 0.5, viewport: viewport, graphSymbol: "atlas:flow:lanes")
+            let expandedGeom = edgesNode.geometry
+            scene.expandedGraphNodes.remove("flow:0")
+            scene.update(center: .zero, scale: 0.5, viewport: viewport, graphSymbol: "atlas:flow:lanes")
+            let recollapsedGeom = edgesNode.geometry
+            #expect(collapsedGeom != nil && expandedGeom != nil && recollapsedGeom != nil)
+            #expect(expandedGeom !== collapsedGeom)
+            #expect(recollapsedGeom !== expandedGeom)
         }
     }
 

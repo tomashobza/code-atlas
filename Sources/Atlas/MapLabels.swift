@@ -847,7 +847,8 @@ final class MapLabelsOverlay {
         opacity: CGFloat = 1.0
     ) {
         let safeScale = max(scale, 1e-4)
-        let baseAlpha = (1.0 - Self.smoothstep(safeScale, edge0: 0.65, edge1: 0.88)) * opacity
+        // note: fade out before Viewer.readingScale (~0.73) so pills never sit on top of readable sheet headers
+        let baseAlpha = (1.0 - Self.smoothstep(safeScale, edge0: 0.45, edge1: 0.65)) * opacity
         guard let flowRootNode, !nodes.isEmpty, viewport.width > 0, viewport.height > 0, baseAlpha > 0.02 else {
             hideFlow()
             return

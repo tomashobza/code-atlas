@@ -36,7 +36,10 @@ final class AtlasScene {
     private let usesSemanticSpans: Bool
 
     private let symbolGraph: SymbolGraphIndex
-    private var cachedNeighborhood: SymbolNeighborhood?
+    private var cachedNeighborhood: SymbolNeighborhood? {
+        // note: whenever the graph layout is invalidated or rebuilt, edges must rebuild too
+        didSet { lastRenderedGraphSymbol = nil }
+    }
     private var reviewOutlineNode: SCNNode?
     /// What the review map shows; set by the viewer whenever the review state changes.
     var reviewMapState: (steps: [AtlasReviewStep], current: Int?, visited: Set<String>) = ([], nil, []) {
