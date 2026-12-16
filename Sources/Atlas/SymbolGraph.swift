@@ -1686,7 +1686,8 @@ enum SymbolGraphRenderer {
             if isFlow {
                 (c0, c1) = flowEdgeColors(via: toNode.badgeText)
                 let yA = flowHighlightY(for: fromNode)
-                let yB = flowHighlightY(for: toNode)
+                // note: a call leaves the caller's call-site line and enters the callee at its header
+                let yB = flowHeaderY(for: toNode)
 
                 if b.minX > a.maxX + 4 {
                     let p0 = CGPoint(x: a.maxX, y: yA)
@@ -1813,6 +1814,11 @@ enum SymbolGraphRenderer {
             }
         }
         return node.frame.midY
+    }
+
+    private static func flowHeaderY(for node: SymbolGraphNode) -> CGFloat {
+        let hdrH = min(CodeLayoutMetrics.fileHeaderHeight, node.frame.height)
+        return node.frame.maxY - hdrH * 0.5
     }
 
     private static func flowEdgeColors(via: String?) -> (SIMD4<Float>, SIMD4<Float>) {
