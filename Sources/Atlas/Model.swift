@@ -62,6 +62,7 @@ struct AtlasSymbol: Codable {
     var nameLine: Int? = nil
     var nameColumn: Int? = nil
     var nameEndColumn: Int? = nil
+    var navigationPriority: Int? = nil
 }
 struct AtlasCall: Codable { let from, to, file: String; let line, column, endColumn: Int }
 struct AtlasReference: Codable { let from: String?; let to, file: String; let line, column, endColumn: Int; var inferred: Bool? = nil }

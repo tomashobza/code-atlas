@@ -1,0 +1,7 @@
+[
+  {"file":"index.mjs","worker":"CLI","name":"main","via":"Entry","start":2508,"end":2543,"line":2536},
+  {"file":"index.mjs","worker":"Indexer","name":"indexDirectory","via":"Call","start":949,"end":981,"line":951},
+  {"file":"index.mjs","worker":"Discovery","name":"discoverFiles","via":"Call","start":66,"end":91,"line":88},
+  {"file":"index.mjs","worker":"Discovery","name":"walk","via":"Call","start":69,"end":86,"line":82},
+  {"file":"index.mjs","worker":"Discovery","name":"isSkippedFile","via":"Call","start":61,"end":64,"line":62}
+]

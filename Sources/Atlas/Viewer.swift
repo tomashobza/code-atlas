@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SceneKit
 
 final class Viewer: NSView {
@@ -60,6 +61,9 @@ final class Viewer: NSView {
         var progress: CGFloat
     }
     private var focusAnim: FocusAnim?
+    private let arrivalLayer = CAShapeLayer()
+    private var arrivalTarget: (id: String, graph: String?)?
+    private var arrivalPending = false
     private var lastPointer: CGPoint?
     private var lastClickedReadingNode: (symbol: String, nodeID: String, point: CGPoint)?
     private var reviewIndex: Int?
@@ -68,6 +72,7 @@ final class Viewer: NSView {
     private var _transitionFrameCount = 0
     private let hoverInspector: HoverInspectorView
     private let emptyStateView: EmptyFilterStateView
+    private var quickFinder: QuickFinder?
     private let controlsPanel: ControlsPanelView
 
     private var hiddenLayers: Set<FileLayer> = []
@@ -93,6 +98,7 @@ final class Viewer: NSView {
     private var animation: CameraAnimation?
     private var animationTimer: Timer?
     private var ignoreMomentum = false
+    private var verticalScroll = false
 
     // Gesture coalescing state
     private var needsSceneUpdate = false
@@ -293,6 +299,12 @@ final class Viewer: NSView {
         addSubview(canvasView)
         hoverInspector.translatesAutoresizingMaskIntoConstraints = false
         addSubview(hoverInspector)
+        let arrivalColor = NSColor(srgbRed: 1, green: 0.82, blue: 0.4, alpha: 1)
+        arrivalLayer.fillColor = arrivalColor.withAlphaComponent(0.24).cgColor
+        arrivalLayer.strokeColor = arrivalColor.cgColor
+        arrivalLayer.lineWidth = 1.5
+        arrivalLayer.opacity = 0
+        hoverInspector.layer?.insertSublayer(arrivalLayer, at: 0)
         NSLayoutConstraint.activate([
             canvasView.leadingAnchor.constraint(equalTo: leadingAnchor),
             canvasView.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -321,6 +333,7 @@ final class Viewer: NSView {
         controlsPanel.onExitGraph = { [weak self] in self?.exitGraphAction() }
         controlsPanel.onZoomOut = { [weak self] in self?.zoomOutAction() }
         controlsPanel.onZoomReset = { [weak self] in self?.resetViewAction() }
+        controlsPanel.onFind = { [weak self] in self?.showQuickFinder() }
         controlsPanel.onZoomIn = { [weak self] in self?.zoomInAction() }
         controlsPanel.onToggleLayer = { [weak self] layer, visible in
             self?.setLayer(layer, visible: visible)
@@ -400,6 +413,7 @@ final class Viewer: NSView {
         reviewIndex = nil
         visitedSteps = []
         appliedHiddenLayers = pending.hiddenLayers
+        clearArrival()
         atlasScene = pending.scene
         _filterRebuildCount += 1
 
@@ -479,8 +493,57 @@ final class Viewer: NSView {
             atlasScene.focusTransition = nil
             atlasScene.update(center: center, scale: scale, viewport: viewport, graphSymbol: graphSymbol)
         }
+        updateArrival()
         if atlasScene.hasPendingGlyphWork { scheduleCoalescedSceneUpdate() }
         updateHUD()
+    }
+
+    private func markArrival(_ id: String, graph: String? = nil) {
+        clearArrival()
+        arrivalTarget = (id, graph)
+        arrivalPending = true
+    }
+
+    private func clearArrival() {
+        arrivalTarget = nil
+        arrivalPending = false
+        arrivalLayer.removeAllAnimations()
+        arrivalLayer.path = nil
+    }
+
+    private func updateArrival() {
+        guard let target = arrivalTarget else { return }
+        guard target.graph == graphSymbol else {
+            clearArrival()
+            return
+        }
+        guard focusAnim == nil else { return }
+        if arrivalPending && animation != nil { return }
+        if !arrivalPending && arrivalLayer.animation(forKey: "arrival") == nil {
+            clearArrival()
+            return
+        }
+        guard let rect = atlasScene.arrivalRect(for: target.id, graphSymbol: target.graph) else {
+            clearArrival()
+            return
+        }
+        let origin = worldToScreen(rect.origin)
+        let height = max(5, rect.height * scale)
+        let screenRect = CGRect(
+            x: origin.x, y: origin.y + (rect.height * scale - height) / 2,
+            width: rect.width * scale, height: height)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        arrivalLayer.path = CGPath(roundedRect: screenRect, cornerWidth: 2, cornerHeight: 2, transform: nil)
+        if arrivalPending {
+            arrivalPending = false
+            let fade = CAKeyframeAnimation(keyPath: "opacity")
+            fade.values = [1, 1, 0]
+            fade.keyTimes = [0, 0.375, 1]
+            fade.duration = 1.2
+            arrivalLayer.add(fade, forKey: "arrival")
+        }
+        CATransaction.commit()
     }
 
     private func updateHUD() {
@@ -858,6 +921,7 @@ final class Viewer: NSView {
     }
 
     private func pushJumpOrigin() {
+        clearArrival()
         let state = currentCameraState()
         if backStack.last != state {
             backStack.append(state)
@@ -924,7 +988,7 @@ final class Viewer: NSView {
         applySceneUpdate()
     }
 
-    func openSymbolGraph(for symbolID: String) {
+    func openSymbolGraph(for symbolID: String, markDeclaration: Bool = false) {
         flushPendingSceneUpdate()
         guard atlasScene.symbolNeighborhood(for: symbolID) != nil else { return }
         hoverInspector.clear()
@@ -938,6 +1002,7 @@ final class Viewer: NSView {
         stopAnimation()
         ignoreMomentum = true
         graphSymbol = symbolID
+        if markDeclaration { markArrival(symbolID, graph: symbolID) }
 
         guard bounds.size.width > 0, bounds.size.height > 0 else {
             updateHUD()
@@ -999,15 +1064,16 @@ final class Viewer: NSView {
         case .callSite(let targetID):
             guard let dest = atlasScene.position(of: targetID, graphSymbol: nil) else { return }
             pushJumpOrigin()
-            animateCamera(to: dest, scale: max(scale, Self.readingScale))
+            markArrival(targetID)
+            let line = atlasScene.arrivalRect(for: targetID, graphSymbol: nil)
+            let target = line.map { CGPoint(x: $0.midX, y: $0.midY) } ?? dest
+            animateCamera(to: target, scale: max(scale, Self.readingScale))
 
         case .symbol(let id):
-            openSymbolGraph(for: id)
+            openSymbolGraph(for: id, markDeclaration: true)
 
         case .file(let path):
-            guard let dest = atlasScene.position(of: path, graphSymbol: nil) else { return }
-            pushJumpOrigin()
-            animateCamera(to: dest, scale: max(scale, Self.readingScale))
+            jumpToFile(path)
 
         case .graphNode(let id) where isReviewMapOpen:
             if let target = reviewSteps.firstIndex(where: { $0.id == id }) { goToReviewStep(target) }
@@ -1029,7 +1095,9 @@ final class Viewer: NSView {
                 stopAnimation()
                 ignoreMomentum = true
                 graphSymbol = nil
-                center = sourcePos
+                markArrival(id)
+                let line = atlasScene.arrivalRect(for: id, graphSymbol: nil)
+                center = line.map { CGPoint(x: $0.midX, y: $0.midY) } ?? sourcePos
                 scale = clampScale(Self.readingScale)
                 closeSymbolGraph(prevSym, graphCenter: prevCenter, graphScale: prevScale)
                 return
@@ -1056,6 +1124,7 @@ final class Viewer: NSView {
     }
 
     private func restoreExactCameraState(_ state: CameraState) {
+        clearArrival()
         if state.graphSymbol != graphSymbol {
             hoverInspector.clear()
             cancelTransition()
@@ -1136,6 +1205,47 @@ final class Viewer: NSView {
         window?.makeFirstResponder(self)
     }
 
+    private func showQuickFinder(scope: QuickFinder.Scope = .files) {
+        guard let window, window.attachedSheet == nil else { return }
+        hoverInspector.clear()
+        let finder = QuickFinder(index: filteredIndex, scope: scope) { [weak self] target in
+            self?.chooseFinderTarget(target)
+        }
+        guard let panel = finder.window else { return }
+        quickFinder = finder
+        window.beginSheet(panel) { [weak self] _ in
+            self?.quickFinder = nil
+            if let self { self.window?.makeFirstResponder(self) }
+        }
+    }
+
+    private func chooseFinderTarget(_ target: QuickFinder.Target) {
+        flushPendingSceneUpdate()
+        switch target {
+        case .symbol(let id):
+            openSymbolGraph(for: id)
+        case .file(let path):
+            jumpToFile(path)
+        case .folder(let path):
+            guard let (destination, zoom) = atlasScene.folderCamera(path: path, viewport: bounds.size) else { return }
+            cancelTransition()
+            pushJumpOrigin()
+            graphSymbol = nil
+            ignoreMomentum = true
+            animateCamera(to: destination, scale: zoom)
+        }
+    }
+
+    private func jumpToFile(_ path: String) {
+        guard let destination = atlasScene.position(of: path, graphSymbol: nil) else { return }
+        cancelTransition()
+        pushJumpOrigin()
+        let wasInGraph = graphSymbol != nil
+        graphSymbol = nil
+        ignoreMomentum = true
+        animateCamera(to: destination, scale: wasInGraph ? Self.readingScale : max(scale, Self.readingScale))
+    }
+
     // MARK: - Keyboard
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -1151,6 +1261,12 @@ final class Viewer: NSView {
     private func handleShortcut(_ event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+
+        if key == "f", flags == .command || flags == .control
+            || flags == [.command, .shift] || flags == [.control, .shift] {
+            showQuickFinder(scope: flags.contains(.shift) ? .symbols : .files)
+            return true
+        }
 
         // note: Ctrl-I is ASCII Tab; handling in performKeyEquivalent prevents AppKit key-view-loop interception
         if flags == .control {
@@ -1252,16 +1368,17 @@ final class Viewer: NSView {
 
     fileprivate func handleScrollWheel(_ event: NSEvent) {
         hoverInspector.clear()
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if event.momentumPhase.isEmpty {
             ignoreMomentum = false
+            verticalScroll = flags.contains(.shift)
             cancelTransition()
             stopAnimation()
         } else if ignoreMomentum {
             return
         }
 
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if flags.contains(.command) || flags.contains(.option) {
+        if !verticalScroll && (flags.contains(.command) || flags.contains(.option)) {
             let factor = exp(event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 0.01 : 0.1))
             let loc = convert(event.locationInWindow, from: nil)
             zoom(to: scale * factor, around: loc, coalesced: true)
@@ -1269,10 +1386,16 @@ final class Viewer: NSView {
         }
 
         let mult: CGFloat = event.hasPreciseScrollingDeltas ? 1.0 : 14.0
-        let dx = event.scrollingDeltaX * mult
-        let dy = event.scrollingDeltaY * mult
-        center.x -= dx / scale
-        center.y += dy / scale
+        let dx = event.scrollingDeltaX
+        var dy = event.scrollingDeltaY
+        if verticalScroll {
+            // AppKit can report Shift-scroll as horizontal motion.
+            if dy == 0 { dy = dx }
+            dy *= 1.5
+        } else {
+            center.x -= dx * mult / scale
+        }
+        center.y += dy * mult / scale
         scheduleCoalescedSceneUpdate()
     }
 

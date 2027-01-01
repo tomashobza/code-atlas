@@ -222,6 +222,19 @@ final class AtlasScene {
         } else {
             bounds = atlasBounds
         }
+        return fittedCamera(bounds: bounds, viewport: viewport)
+    }
+
+    func folderCamera(path: String, viewport: CGSize) -> (CGPoint, CGFloat)? {
+        var bounds = CGRect.null
+        for directory in directories where directory.name == path || directory.name.hasPrefix(path + "/") {
+            bounds = bounds.union(directory.frame)
+        }
+        guard !bounds.isNull else { return nil }
+        return fittedCamera(bounds: bounds, viewport: viewport)
+    }
+
+    private func fittedCamera(bounds: CGRect, viewport: CGSize) -> (CGPoint, CGFloat) {
         guard !bounds.isEmpty, viewport.width > 0, viewport.height > 0 else {
             return (.zero, 1.0)
         }
@@ -661,6 +674,27 @@ final class AtlasScene {
             }
             return nil
         }
+    }
+
+    func arrivalRect(for id: String, graphSymbol: String?) -> CGRect? {
+        if let graphSymbol {
+            guard let node = neighborhood(for: graphSymbol)?.nodes.first(where: { $0.id == id })
+            else { return nil }
+            guard let block = node.sourceBlock else { return node.frame }
+            let layout = ContextualSourceSheetLayout(
+                frameSize: node.frame.size, firstLine: block.firstLine,
+                lineCount: block.lines.count, highlightLine: block.highlightLine)
+            return layout.highlightRect?.offsetBy(dx: node.frame.minX, dy: node.frame.minY)
+        }
+        if let (fileIdx, symIdx) = symbolIndexByID[id] {
+            let file = files[fileIdx]
+            let line = file.symbols[symIdx].startLine
+            return blockRect(file: file.path, startLine: line, endLine: line)
+        }
+        if let ref = symbolGraph.referenceLocation(for: id) {
+            return blockRect(file: ref.file, startLine: ref.line, endLine: ref.line)
+        }
+        return nil
     }
 
     /// World rect of a run of lines in a file sheet, full sheet width.

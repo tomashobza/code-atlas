@@ -24,6 +24,20 @@ function makeFixture(files) {
   };
 }
 
+const functionWithLines = (name, body) => [`export function ${name}() {`, ...body, "}"];
+
+
+const functionWithBody = (name, body) => [`export function ${name}() {`, `  ${body}`, "}"];
+
+
+const filler = (name) => functionWithLines(name, Array.from({ length: 10 }, (_, i) => `  const ${name}${i} = ${i};`));
+
+const makeReviewFixture = (v) => ({
+  "src/a.ts": [`export const SETTING = ${v};`, "", "", "", "", "", ...functionWithBody("top", `return mid() + ${v};`), ...functionWithBody("mid", `return leaf() + ${v};`), ...functionWithBody("leaf", `return ${v};`)],
+  "src/loop.ts": [...functionWithBody("ping", `return pong() + ${v};`), ...functionWithBody("pong", `return ping() + ${v};`)],
+  "aaa/first.test.ts": ['import { top } from "../src/a";', ...functionWithBody("check", `return top() + ${v};`)],
+});
+
 test("CLI outputs valid AtlasIndex JSON matching Model.swift schema", (t) => {
   const fix = makeFixture({
     "src/a.ts": "export function helper() {\n  return 1;\n}\n",
@@ -53,6 +67,7 @@ test("CLI outputs valid AtlasIndex JSON matching Model.swift schema", (t) => {
         "nameColumn",
         "nameEndColumn",
         "nameLine",
+        "navigationPriority",
         "startLine",
       ]);
       assert.equal(typeof s.id, "string");
@@ -135,6 +150,7 @@ test("lines are 1-based inclusive and columns are UTF-16 0-based end-exclusive",
     id: "utf16.ts#target",
     name: "target",
     kind: "function",
+    navigationPriority: 1,
     startLine: 2,
     endLine: 4,
     nameLine: 2,
@@ -147,6 +163,7 @@ test("lines are 1-based inclusive and columns are UTF-16 0-based end-exclusive",
     id: "utf16.ts#caller",
     name: "caller",
     kind: "function",
+    navigationPriority: 1,
     startLine: 5,
     endLine: 5,
     nameLine: 5,
@@ -490,37 +507,37 @@ test("resolves value/type imports, re-exports, dual namespaces, enums, and JSX c
   const idx = indexDirectory(fix.dir);
   const byPath = new Map(idx.files.map((f) => [f.path, f]));
 
-  const consumerRefs = idx.refs
+  const consumerRefs = new Set(idx.refs
     .filter((r) => r.file === "consumer.tsx")
     .map((r) => {
       const f = byPath.get(r.file);
       return `${r.from ?? "<top>"} -> ${r.to} @L${r.line}:${f.lines[r.line - 1].slice(r.column, r.endColumn)}`;
-    });
+    }));
 
   // Value `Item` resolves to const Item; type `Item` resolves to type Item!
-  assert.ok(consumerRefs.includes("<top> -> types.ts#defVal @L1:def"));
-  assert.ok(consumerRefs.includes("<top> -> types.ts#Config @L1:Config"));
-  assert.ok(consumerRefs.includes("<top> -> types.ts#Mode @L3:Mode"));
-  assert.ok(consumerRefs.includes("consumer.tsx#render -> types.ts#Config @L5:Config"));
-  assert.ok(consumerRefs.includes("consumer.tsx#render -> types.ts#Item @L5:Item"));
-  assert.ok(consumerRefs.includes("consumer.tsx#render -> types.ts#Config @L5:Config"));
-  assert.ok(consumerRefs.includes("consumer.tsx#render -> types.ts#Mode @L6:Mode"));
-  assert.ok(consumerRefs.includes("consumer.tsx#render -> types.ts#Mode.Fast @L6:Fast"));
-  assert.ok(consumerRefs.includes("consumer.tsx#render -> types.ts#Mode @L7:M"));
-  assert.ok(consumerRefs.includes("consumer.tsx#render -> types.ts#Mode.Slow @L7:Slow"));
+  assert.ok(consumerRefs.has("<top> -> types.ts#defVal @L1:def"));
+  assert.ok(consumerRefs.has("<top> -> types.ts#Config @L1:Config"));
+  assert.ok(consumerRefs.has("<top> -> types.ts#Mode @L3:Mode"));
+  assert.ok(consumerRefs.has("consumer.tsx#render -> types.ts#Config @L5:Config"));
+  assert.ok(consumerRefs.has("consumer.tsx#render -> types.ts#Item @L5:Item"));
+  assert.ok(consumerRefs.has("consumer.tsx#render -> types.ts#Config @L5:Config"));
+  assert.ok(consumerRefs.has("consumer.tsx#render -> types.ts#Mode @L6:Mode"));
+  assert.ok(consumerRefs.has("consumer.tsx#render -> types.ts#Mode.Fast @L6:Fast"));
+  assert.ok(consumerRefs.has("consumer.tsx#render -> types.ts#Mode @L7:M"));
+  assert.ok(consumerRefs.has("consumer.tsx#render -> types.ts#Mode.Slow @L7:Slow"));
   // Item value on line 8 resolves to const Item (Item@3)
   const constItemSym = byPath
     .get("types.ts")
     .symbols.find((s) => s.name === "Item" && s.kind === "variable");
   assert.ok(constItemSym);
-  assert.ok(consumerRefs.includes(`consumer.tsx#render -> ${constItemSym.id} @L8:Item`));
+  assert.ok(consumerRefs.has(`consumer.tsx#render -> ${constItemSym.id} @L8:Item`));
   // typeof def and def on line 9 both resolve to types.ts#defVal
   assert.equal(
     idx.refs.filter((r) => r.file === "consumer.tsx" && r.line === 9 && r.to === "types.ts#defVal").length,
     2
   );
   // JSX <Button> resolves to Button, <div> does NOT emit any ref
-  assert.ok(consumerRefs.includes("consumer.tsx#render -> consumer.tsx#Button @L10:Button"));
+  assert.ok(consumerRefs.has("consumer.tsx#render -> consumer.tsx#Button @L10:Button"));
   assert.equal(
     idx.refs.some((r) => r.file === "consumer.tsx" && r.line === 4 && byPath.get(r.file).lines[3].slice(r.column, r.endColumn) === "div"),
     false
@@ -646,12 +663,10 @@ test("--diff interleaves removed lines, marks added lines, remaps line numbers, 
 test("--diff folds unchanged code away and keeps the changed function whole", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "atlas-fold-"));
   const run = (...args) => execFileSync("git", ["-C", root, "-c", "user.email=a@b.c", "-c", "user.name=t", ...args]);
-  const fn = (name, body) => [`export function ${name}() {`, ...body, "}"];
-  const filler = (name) => fn(name, Array.from({ length: 10 }, (_, i) => `  const ${name}${i} = ${i};`));
   const write = (body) =>
     fs.writeFileSync(
       path.join(root, "a.ts"),
-      [...filler("before"), ...fn("target", body), ...filler("after"), ...fn("caller", ["  return target();"])].join("\n")
+      [...filler("before"), ...functionWithLines("target", body), ...filler("after"), ...functionWithLines("caller", ["  return target();"])].join("\n")
     );
   run("init", "-q", "-b", "main");
   write(["  return 1;"]);
@@ -728,13 +743,7 @@ test("--diff pulls in callers from unchanged files, capped at 8, exact before na
 });
 
 test("--diff orders review steps callee before caller, cycles by position, tests last", () => {
-  const fn = (name, body) => [`export function ${name}() {`, `  ${body}`, "}"];
-  const make = (v) => ({
-    "src/a.ts": [`export const SETTING = ${v};`, "", "", "", "", "", ...fn("top", `return mid() + ${v};`), ...fn("mid", `return leaf() + ${v};`), ...fn("leaf", `return ${v};`)],
-    "src/loop.ts": [...fn("ping", `return pong() + ${v};`), ...fn("pong", `return ping() + ${v};`)],
-    "aaa/first.test.ts": ['import { top } from "../src/a";', ...fn("check", `return top() + ${v};`)],
-  });
-  const root = diffRepo(make(1), make(2));
+  const root = diffRepo(makeReviewFixture(1), makeReviewFixture(2));
   const { review } = indexDirectory(root, { diffBase: "main" });
   assert.deepEqual(review.map((s) => s.title), ["a.ts (top level)", "leaf", "mid", "top", "ping", "pong", "check"]);
   assert.deepEqual(review[0], { id: "src/a.ts:1", file: "src/a.ts", startLine: 1, endLine: 2, title: "a.ts (top level)", added: 1, removed: 1, callers: 0, calls: [] });
@@ -745,3 +754,210 @@ test("--diff orders review steps callee before caller, cycles by position, tests
   assert.deepEqual(indexDirectory(root, { diffBase: "main", all: true }).review.map((s) => s.title), review.map((s) => s.title));
 });
 
+
+test("combines Python and TypeScript graphs and resolves explicit Python imports", (t) => {
+  const fixture = makeFixture({
+    "app.ts": "export function jsEntry() {}\n",
+    "pkg/targets.py": "def target():\n    pass\n",
+    "pkg/work.py": [
+      "from .targets import target as aliased",
+      "from . import targets",
+      "class Worker:",
+      "    async def work(self):",
+      '        value = "é🐍"; aliased()',
+      "        targets.target()",
+      "    def shadowed(self, aliased):",
+      "        aliased()",
+      "",
+    ].join("\n"),
+    "pkg/incomplete.py": "def incomplete(\n",
+  });
+  t.after(() => fixture.cleanup());
+  const index = JSON.parse(execFileSync(process.execPath, [INDEXER_PATH, fixture.dir], {
+    encoding: "utf8", env: { ...process.env, PATH: "" },
+  }));
+  assert.deepEqual(index.files.map((file) => file.path), [
+    "app.ts", "pkg/incomplete.py", "pkg/targets.py", "pkg/work.py",
+  ]);
+  assert.deepEqual(index.calls.map(({ from, to, line }) => ({ from, to, line })), [
+    { from: "pkg/work.py#Worker.work", to: "pkg/targets.py#target", line: 5 },
+    { from: "pkg/work.py#Worker.work", to: "pkg/targets.py#target", line: 6 },
+  ]);
+  assert.equal(index.calls[0].column, '        value = "é🐍"; '.length);
+  assert.equal(index.refs.length, 2);
+
+  const git = (...args) => execFileSync("git", [
+    "-C", fixture.dir, "-c", "user.email=atlas@example.com", "-c", "user.name=Atlas", ...args,
+  ]);
+  git("init", "-q");
+  git("add", ".");
+  git("commit", "-qm", "Initial fixture");
+  fs.writeFileSync(path.join(fixture.dir, "pkg/targets.py"), "def target():\n    return 42\n");
+  const diff = indexDirectory(fixture.dir, { diffBase: "HEAD" });
+  assert.equal(diff.files.find((file) => file.path === "pkg/work.py")?.context, true);
+  assert.ok(diff.review.length);
+});
+
+test("Go resolves module-local calls, methods, and shadowing", (t) => {
+  try {
+    execFileSync("go", ["version"], { stdio: "ignore" });
+  } catch (error) {
+    if (error.code !== "ENOENT") {throw error;}
+    return t.skip("go is unavailable");
+  }
+  const fixture = makeFixture({
+    "go.mod": "module example.com/atlas-fixture\n",
+    "main.go": `package main
+import alias "example.com/atlas-fixture/internal/worker"
+func run() {
+    w := alias.Worker{}
+    w.Run()
+    alias.Start()
+    shadow := func() {}
+    shadow()
+}
+`,
+    "internal/worker/worker.go": `package worker
+type Worker struct{}
+type Alias = Worker
+func (Worker) Run() { Start() }
+func Start() {}
+`,
+    "internal/worker/excluded.go": `//go:build atlas_test_never
+
+package worker
+func Start() {}
+`,
+    "extra.ts": "export function extra() {}\n",
+  });
+  t.after(() => fixture.cleanup());
+
+  const index = indexDirectory(fixture.dir);
+  const symbols = index.files.flatMap((file) => file.symbols);
+  const worker = symbols.find((symbol) => symbol.name === "Worker");
+  assert.equal(worker.kind, "type");
+  assert.equal(worker.navigationPriority, 1);
+  assert.equal(symbols.find((symbol) => symbol.name === "Alias").navigationPriority, 2);
+  assert.equal(symbols.find((symbol) => symbol.name === "extra").navigationPriority, 1);
+  assert.ok(symbols.every((symbol) => !("navigationKind" in symbol)));
+  assert.equal(index.files.length, 4);
+  assert.deepEqual(index.calls.map(({ from, to }) => [from, to]), [
+    ["internal/worker/worker.go#Worker.Run", "internal/worker/worker.go#Start"],
+    ["main.go#run", "internal/worker/worker.go#Worker.Run"],
+    ["main.go#run", "internal/worker/worker.go#Start"],
+  ]);
+  assert.ok(index.refs.some(({ to }) => to === "internal/worker/worker.go#Worker"));
+});
+
+test("Rust links direct calls without Cargo and skips shadowed names", (t) => {
+  const fixture = makeFixture({
+    "Cargo.toml": '[package]\nname = "fixture"\nversion = "0.1.0"\n',
+    "src/main.rs": [
+      "mod worker;",
+      "use crate::worker::{start as launch};",
+      'fn main() { let _ = "🐍"; launch(); worker::start(); }',
+      "fn shadowed() { let launch = || {}; launch(); }",
+    ].join("\n"),
+    "src/worker.rs": "pub fn start() { helper(); }\nfn helper() {}\n",
+  });
+  t.after(() => fixture.cleanup());
+  const index = JSON.parse(execFileSync(process.execPath, [INDEXER_PATH, fixture.dir], {
+    encoding: "utf8", env: { ...process.env, PATH: "" },
+  }));
+  assert.deepEqual(index.calls.map(({ from, to }) => [from, to]), [
+    ["src/main.rs#main", "src/worker.rs#start"],
+    ["src/main.rs#main", "src/worker.rs#start"],
+    ["src/worker.rs#start", "src/worker.rs#helper"],
+  ]);
+  assert.equal(index.calls[0].column, 'fn main() { let _ = "🐍"; '.length);
+});
+
+test("Java indexes declarations and unambiguous calls using only Node", (t) => {
+  const fixture = makeFixture({
+    "src/App.java": [
+      "package app;",
+      "import lib.Util;",
+      "public class App {",
+      "  App() {}",
+      '  int run() { String emoji = "🐍"; return Util.start() + this.helper() + ambiguous(1); }',
+      "  int helper() { return 1; }",
+      "  int ambiguous(int value) { return value; }",
+      "  int ambiguous(long value) { return 0; }",
+      "  record Nested(int value) {}",
+      "}",
+    ].join("\n"),
+    "src/Util.java": "package lib; public class Util { public static int start() { return 2; } }",
+    "src/Incomplete.java": "public class Incomplete {",
+  });
+  t.after(() => fixture.cleanup());
+  const graph = JSON.parse(execFileSync(process.execPath, [INDEXER_PATH, fixture.dir], {
+    encoding: "utf8",
+    env: { ...process.env, PATH: "", JAVA_HOME: "" },
+  }));
+  const app = graph.files.find((file) => file.path === "src/App.java");
+  assert.equal(app.symbols.filter((symbol) => symbol.id === "src/App.java#App.App").length, 1);
+  assert.deepEqual(graph.calls.map(({ from, to }) => [from, to]), [
+    ["src/App.java#App.run", "src/Util.java#Util.start"],
+    ["src/App.java#App.run", "src/App.java#App.helper"],
+  ]);
+  assert.equal(graph.calls[0].column, app.lines[4].indexOf("start"));
+  assert.deepEqual(graph.files.find((file) => file.path === "src/Incomplete.java").symbols, []);
+});
+
+test("Swift links calls within a target without the Swift toolchain", (t) => {
+  const fixture = makeFixture({
+    "Sources/App/Screen.swift": [
+      "struct Screen {",
+      '    func show() { let emoji = "🐍"; self.draw(); render(); Paint.fill() }',
+      "    func shadowed() { let render = {}; render() }",
+      "}",
+    ].join("\n"),
+    "Sources/App/Paint.swift": [
+      "struct Paint { static func fill() {} }",
+      "extension Screen { func draw() {} }",
+      "func render() {}",
+    ].join("\n"),
+    "Sources/Other/Shared.swift": "func render() {}",
+  });
+  t.after(() => fixture.cleanup());
+  const index = JSON.parse(execFileSync(process.execPath, [INDEXER_PATH, fixture.dir], {
+    encoding: "utf8", env: { ...process.env, PATH: "" },
+  }));
+  assert.deepEqual(index.calls.map(({ from, to }) => [from, to]), [
+    ["Sources/App/Screen.swift#Screen.show", "Sources/App/Paint.swift#Screen.draw"],
+    ["Sources/App/Screen.swift#Screen.show", "Sources/App/Paint.swift#render"],
+    ["Sources/App/Screen.swift#Screen.show", "Sources/App/Paint.swift#Paint.fill"],
+  ]);
+  assert.equal(index.calls[0].column, '    func show() { let emoji = "🐍"; self.'.length);
+});
+
+test("Bash, Kotlin, SQL, and C/C++ index together without language toolchains", (t) => {
+  const fixture = makeFixture({
+    "scripts/run.sh": 'source "$(dirname "$0")/shared.sh"\nrun() { helper; }\n',
+    "scripts/shared.sh": "helper() { echo hi; }\n",
+    "mobile/Screen.kt": "package mobile\nimport shared.paint as draw\nclass Screen {\nfun render() { draw() }\n}\n",
+    "shared/Paint.kt": "package shared\nfun paint() {}\n",
+    "db/schema.sql": 'CREATE TABLE "Items" (id INT);\nCREATE VIEW items_view AS SELECT * FROM "Items";\n',
+    "db/migrate.sql": 'ALTER TABLE "Items" ADD COLUMN title TEXT;\nWITH items_view AS (SELECT * FROM "Items") SELECT * FROM items_view;\n',
+    "native/main.cpp": '#include "values.h"\nnamespace ui { class View { public: int size() { return 1; } }; }\n',
+    "native/values.h": "int value(void);\n",
+    "native/values.c": '#include "values.h"\nint value(void) { return 1; }\n',
+  });
+  t.after(() => fixture.cleanup());
+  const index = JSON.parse(execFileSync(process.execPath, [INDEXER_PATH, fixture.dir], {
+    encoding: "utf8", env: { ...process.env, PATH: "" },
+  }));
+  assert.deepEqual(index.calls.map(({ from, to }) => [from, to]), [
+    ["mobile/Screen.kt#Screen.render", "shared/Paint.kt#paint"],
+    ["scripts/run.sh#run", "scripts/shared.sh#helper"],
+  ]);
+  assert.deepEqual(index.refs.filter(({ file }) => file.startsWith("db/") || file.startsWith("native/"))
+    .map(({ file, to }) => [file, to]), [
+    ["db/migrate.sql", "db/schema.sql#Items"],
+    ["db/migrate.sql", "db/schema.sql#Items"],
+    ["db/schema.sql", "db/schema.sql#Items"],
+    ["native/main.cpp", "native/values.h#<header>"],
+    ["native/values.c", "native/values.h#<header>"],
+  ]);
+  assert.ok(index.files.some(({ symbols }) => symbols.some(({ id }) => id === "native/main.cpp#ui.View.size")));
+});

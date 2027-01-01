@@ -1,0 +1,13 @@
+(function_item name: (identifier) @function)
+(mod_item name: (identifier) @module)
+(struct_item name: (type_identifier) @struct)
+(enum_item name: (type_identifier) @enum)
+(trait_item name: (type_identifier) @interface)
+(type_item name: (type_identifier) @type)
+[(const_item name: (identifier) @variable)
+ (static_item name: (identifier) @variable)]
+(use_declaration argument: (_) @import)
+(call_expression function: [(identifier) (scoped_identifier) (generic_function)] @call)
+(parameter pattern: (identifier) @binding)
+(let_declaration pattern: (identifier) @binding)
+(closure_parameters (identifier) @binding)

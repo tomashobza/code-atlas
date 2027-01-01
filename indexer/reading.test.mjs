@@ -54,32 +54,50 @@ function assertReadingBlockSchema(block) {
   assert.ok(Number.isInteger(block.anchorLine) && block.anchorLine >= 1);
 }
 
+const workerFile = (body) => [
+  'import { Queue } from "./queue";',
+  "",
+  "export class Worker {",
+  "  private flag = false;",
+  "  private queue = new Queue();",
+  "",
+  "  setFlag(next: boolean) {",
+  "    this.flag = next;",
+  "  }",
+  "",
+  "  process(item: string) {",
+  ...body,
+  "  }",
+  "",
+  "  dispatch(item: string) {",
+  "    this.process(item);",
+  "  }",
+  "}",
+];
+
+
+const makeEntry = (extra) => [
+  'import { u1, u2, u3, u4, u5, u6, addedUse } from "./helpers";',
+  "export function run() {",
+  "  let n = 0;",
+  "  n += u1();",
+  "  n += u2();",
+  "  n += u3();",
+  "  n += u4();",
+  "  n += u5();",
+  "  n += u6();",
+  ...extra,
+  "  return n;",
+  "}",
+];
+
+
 test("step.reading emits focus, caller, state, and use blocks deterministically", (t) => {
   const queueLines = [
     "export class Queue {",
     "  private items: string[] = [];",
     "  push(item: string) {",
     "    this.items.push(item);",
-    "  }",
-    "}",
-  ];
-  const workerFile = (body) => [
-    'import { Queue } from "./queue";',
-    "",
-    "export class Worker {",
-    "  private flag = false;",
-    "  private queue = new Queue();",
-    "",
-    "  setFlag(next: boolean) {",
-    "    this.flag = next;",
-    "  }",
-    "",
-    "  process(item: string) {",
-    ...body,
-    "  }",
-    "",
-    "  dispatch(item: string) {",
-    "    this.process(item);",
     "  }",
     "}",
   ];
@@ -107,7 +125,7 @@ test("step.reading emits focus, caller, state, and use blocks deterministically"
   assert.ok(step, "expected review step for Worker.process");
   assert.ok(Array.isArray(step.reading) && step.reading.length >= 4, "expected step.reading blocks");
 
-  for (const block of step.reading) assertReadingBlockSchema(block);
+  for (const block of step.reading) {assertReadingBlockSchema(block);}
 
   const byRole = (role) => step.reading.filter((b) => b.role === role);
   assert.equal(byRole("focus").length, 1);
@@ -365,20 +383,6 @@ test("step.reading ranks changed-line uses above unchanged uses under the use bu
     "export function u5() { return 5; }",
     "export function u6() { return 6; }",
     "export function addedUse() { return 7; }",
-  ];
-  const makeEntry = (extra) => [
-    'import { u1, u2, u3, u4, u5, u6, addedUse } from "./helpers";',
-    "export function run() {",
-    "  let n = 0;",
-    "  n += u1();",
-    "  n += u2();",
-    "  n += u3();",
-    "  n += u4();",
-    "  n += u5();",
-    "  n += u6();",
-    ...extra,
-    "  return n;",
-    "}",
   ];
 
   const root = diffRepo(

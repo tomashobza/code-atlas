@@ -1,0 +1,6 @@
+(function_declarator declarator: [(identifier) (field_identifier)] @function)
+(struct_specifier name: (type_identifier) @struct body: (_))
+(union_specifier name: (type_identifier) @struct body: (_))
+(enum_specifier name: (type_identifier) @enum body: (_))
+(type_definition declarator: (type_identifier) @type)
+(preproc_include path: (string_literal) @reference)

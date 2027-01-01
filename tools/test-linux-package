@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Exercise the extracted launcher, parser, graphics surface and keyboard navigation.
+set -euo pipefail
+cd "$(dirname "$0")/../dist"
+name="code-atlas-linux-$(uname -m)"
+sha256sum -c "$name.tar.gz.sha256"
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+mkdir "$stage/test install"
+tar -C "$stage/test install" -xzf "$name.tar.gz"
+cd "$stage/test install/$name"
+export ATLAS_FLOW="$PWD/tools/indexer-flow.json"
+export TMPDIR="$stage"
+unset WAYLAND_DISPLAY WAYLAND_SOCKET ATLAS_READ
+xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' bash -eu <<'TEST'
+set -o pipefail
+setsid ./atlas indexer &
+pid=$!
+trap 'kill -- -"$pid" 2>/dev/null || true' EXIT
+window=$(timeout 20 xdotool search --sync --onlyvisible --name '^Code Atlas' | head -1)
+xdotool windowfocus "$window" mousemove 5 5
+# Exclude the toolbar, whose history buttons change state on each jump.
+snapshot() {
+    sleep 0.7
+    import -window "$window" -crop 1180x710+0+70 -resize '120x80!' rgb:- | sha256sum
+}
+lanes=$(snapshot)
+xdotool key 1
+row=$(snapshot)
+xdotool key 2
+snake=$(snapshot)
+[[ $lanes != "$row" && $row != "$snake" && $snake != "$lanes" ]]
+xdotool key 3
+[[ $(snapshot) == "$lanes" ]]
+xdotool key shift+e
+[[ $(snapshot) != "$lanes" ]]
+xdotool key shift+e
+[[ $(snapshot) == "$lanes" ]]
+xdotool key f
+[[ $(snapshot) != "$lanes" ]]
+xdotool key f
+[[ $(snapshot) == "$lanes" ]]
+echo "Linux package smoke test passed"
+TEST

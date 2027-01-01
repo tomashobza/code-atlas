@@ -1,0 +1,7 @@
+(create_table (object_reference name: (identifier) @table))
+(create_view (object_reference name: (identifier) @view))
+(relation (object_reference name: (identifier) @reference))
+(insert (object_reference name: (identifier) @reference))
+(from (object_reference name: (identifier) @reference))
+(alter_table (object_reference name: (identifier) @reference))
+(create_index (object_reference name: (identifier) @reference))

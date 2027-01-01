@@ -31,39 +31,39 @@ function unwrapExpr(node) {
 
 function isFunctionExpr(node) {
   const u = unwrapExpr(node);
-  return u != null && (u.type === "FunctionExpression" || u.type === "ArrowFunctionExpression");
+  return u !== null && u !== undefined && (u.type === "FunctionExpression" || u.type === "ArrowFunctionExpression");
 }
 
 function getPropertyKeyName(node) {
-  if (!node || node.computed) return null;
+  if (!node || node.computed) {return null;}
   const key = node.key;
-  if (!key) return null;
-  if (key.type === "Identifier") return key.name;
-  if (key.type === "PrivateIdentifier") return `#${key.name}`;
-  if (key.type === "Literal" && typeof key.value === "string") return key.value;
+  if (!key) {return null;}
+  if (key.type === "Identifier") {return key.name;}
+  if (key.type === "PrivateIdentifier") {return `#${key.name}`;}
+  if (key.type === "Literal" && typeof key.value === "string") {return key.value;}
   return null;
 }
 
 function getMemberPropName(node) {
-  if (!node || node.type !== "MemberExpression" || node.computed) return null;
+  if (!node || node.type !== "MemberExpression" || node.computed) {return null;}
   const prop = node.property;
-  if (!prop) return null;
-  if (prop.type === "Identifier") return prop.name;
-  if (prop.type === "PrivateIdentifier") return `#${prop.name}`;
+  if (!prop) {return null;}
+  if (prop.type === "Identifier") {return prop.name;}
+  if (prop.type === "PrivateIdentifier") {return `#${prop.name}`;}
   return null;
 }
 
 function walkAst(node, enter) {
-  if (!node || typeof node.type !== "string") return;
-  if (enter(node) === false) return;
+  if (!node || typeof node.type !== "string") {return;}
+  if (enter(node) === false) {return;}
   const keys = visitorKeys[node.type];
-  if (!keys) return;
+  if (!keys) {return;}
   for (const key of keys) {
     const child = node[key];
-    if (!child) continue;
+    if (!child) {continue;}
     if (Array.isArray(child)) {
       for (const item of child) {
-        if (item && typeof item.type === "string") walkAst(item, enter);
+        if (item && typeof item.type === "string") {walkAst(item, enter);}
       }
     } else if (typeof child.type === "string") {
       walkAst(child, enter);
@@ -72,9 +72,9 @@ function walkAst(node, enter) {
 }
 
 function walkThisScope(root, skipNode, enter) {
-  if (!root || root === skipNode) return;
+  if (!root || root === skipNode) {return;}
   walkAst(root, (node) => {
-    if (node === skipNode) return false;
+    if (node === skipNode) {return false;}
     if (
       node !== root &&
       (node.type === "ClassDeclaration" ||
@@ -90,7 +90,7 @@ function walkThisScope(root, skipNode, enter) {
 
 function walkClassThis(clsNode, skipNode, enter) {
   for (const item of clsNode.body?.body ?? []) {
-    if (item === skipNode || item.static) continue;
+    if (item === skipNode || item.static) {continue;}
     if (item.type === "MethodDefinition" && item.value?.body) {
       walkThisScope(item.value.body, skipNode, enter);
     } else if (item.type === "PropertyDefinition" && item.value) {
@@ -100,7 +100,7 @@ function walkClassThis(clsNode, skipNode, enter) {
 }
 
 function getParsed(file) {
-  if (parsedCache.has(file)) return parsedCache.get(file);
+  if (parsedCache.has(file)) {return parsedCache.get(file);}
 
   // Blank removed diff lines so 1-based AST lines stay aligned with file.lines.
   const activeLines = (file.lines ?? []).map((l, i) => (file.diff?.[i] === "-" ? "" : l));
@@ -113,7 +113,7 @@ function getParsed(file) {
       const ext = path.posix.extname(file.path).toLowerCase();
       if (ext === ".js" || ext === ".mjs" || ext === ".cjs") {
         const jsxRes = parseSync(file.path, source, { lang: "jsx" });
-        if (jsxRes.errors.length < res.errors.length) res = jsxRes;
+        if (jsxRes.errors.length < res.errors.length) {res = jsxRes;}
       }
     }
   } catch {
@@ -128,15 +128,15 @@ function getParsed(file) {
 
   const lineStarts = [0];
   for (let i = 0; i < source.length; i++) {
-    if (source.charCodeAt(i) === 10) lineStarts.push(i + 1);
+    if (source.charCodeAt(i) === 10) {lineStarts.push(i + 1);}
   }
   const lineOf = (offset) => {
     let lo = 0;
     let hi = lineStarts.length - 1;
     while (lo < hi) {
       const mid = (lo + hi + 1) >> 1;
-      if (lineStarts[mid] <= offset) lo = mid;
-      else hi = mid - 1;
+      if (lineStarts[mid] <= offset) {lo = mid;}
+      else {hi = mid - 1;}
     }
     return lo + 1;
   };
@@ -151,11 +151,11 @@ function getParsed(file) {
 
   const imports = new Map();
   for (const stmt of res.program.body ?? []) {
-    if (stmt.type !== "ImportDeclaration" || stmt.importKind === "type") continue;
+    if (stmt.type !== "ImportDeclaration" || stmt.importKind === "type") {continue;}
     const spec = stmt.source?.value;
-    if (typeof spec !== "string" || (!spec.startsWith("./") && !spec.startsWith("../"))) continue;
+    if (typeof spec !== "string" || (!spec.startsWith("./") && !spec.startsWith("../"))) {continue;}
     for (const sp of stmt.specifiers ?? []) {
-      if (sp.importKind === "type") continue;
+      if (sp.importKind === "type") {continue;}
       if (sp.type === "ImportDefaultSpecifier" && sp.local?.name) {
         imports.set(sp.local.name, { spec, imported: sp.local.name, isDefault: true });
       } else if (sp.type === "ImportSpecifier" && sp.local?.name) {
@@ -175,9 +175,9 @@ function getParsed(file) {
 function innermost(symbols, line, pred) {
   let best = null;
   for (const s of symbols) {
-    if (!pred(s)) continue;
+    if (!pred(s)) {continue;}
     if (s.startLine <= line && line <= s.endLine) {
-      if (!best || s.endLine - s.startLine < best.endLine - best.startLine) best = s;
+      if (!best || s.endLine - s.startLine < best.endLine - best.startLine) {best = s;}
     }
   }
   return best;
@@ -186,9 +186,9 @@ function innermost(symbols, line, pred) {
 function enclosingClass(file, sym) {
   let best = null;
   for (const s of file.symbols) {
-    if (s.kind !== "class") continue;
+    if (s.kind !== "class") {continue;}
     if (s.startLine <= sym.startLine && sym.endLine <= s.endLine) {
-      if (!best || s.endLine - s.startLine < best.endLine - best.startLine) best = s;
+      if (!best || s.endLine - s.startLine < best.endLine - best.startLine) {best = s;}
     }
   }
   return best;
@@ -203,16 +203,16 @@ function enclosingMember(file, cls, line) {
       s.startLine >= cls.startLine &&
       s.endLine <= cls.endLine
   );
-  if (sym) return sym;
+  if (sym) {return sym;}
   return { name: cls.name, startLine: line, endLine: line };
 }
 
 function findClassNode(parsed, cls) {
   let best = null;
   for (const c of parsed.classes) {
-    if (c.startLine === cls.startLine && c.endLine === cls.endLine) return c.node;
+    if (c.startLine === cls.startLine && c.endLine === cls.endLine) {return c.node;}
     if (c.startLine <= cls.startLine && cls.endLine <= c.endLine) {
-      if (!best || c.endLine - c.startLine < best.endLine - best.startLine) best = c;
+      if (!best || c.endLine - c.startLine < best.endLine - best.startLine) {best = c;}
     }
   }
   return best?.node ?? null;
@@ -222,16 +222,16 @@ function matchMemberSymbol(file, cls, keyName, startLine, endLine, kind) {
   const fullName = `${cls.name}.${keyName}`;
   let fallback = null;
   for (const s of file.symbols) {
-    if (s.kind !== kind || s.name !== fullName) continue;
-    if (s.startLine < cls.startLine || s.endLine > cls.endLine) continue;
-    if (s.startLine === startLine && s.endLine === endLine) return s;
-    if (!fallback) fallback = s;
+    if (s.kind !== kind || s.name !== fullName) {continue;}
+    if (s.startLine < cls.startLine || s.endLine > cls.endLine) {continue;}
+    if (s.startLine === startLine && s.endLine === endLine) {return s;}
+    if (!fallback) {fallback = s;}
   }
   return fallback;
 }
 
 function getClassInfo(file, parsed, cls) {
-  if (parsed.classInfoCache.has(cls)) return parsed.classInfoCache.get(cls);
+  if (parsed.classInfoCache.has(cls)) {return parsed.classInfoCache.get(cls);}
 
   const clsNode = findClassNode(parsed, cls);
   if (!clsNode) {
@@ -247,29 +247,29 @@ function getClassInfo(file, parsed, cls) {
   const memberBySym = new Map();
 
   for (const item of clsNode.body?.body ?? []) {
-    if (item.static) continue;
+    if (item.static) {continue;}
     const keyName = getPropertyKeyName(item);
-    if (!keyName) continue;
+    if (!keyName) {continue;}
     const startLine = parsed.lineOf(item.start);
     const endLine = parsed.endLineOf(item.start, item.end);
 
     if (item.type === "MethodDefinition") {
       const sym = matchMemberSymbol(file, cls, keyName, startLine, endLine, "method");
       const entry = { sym, node: item, kind: item.kind, name: keyName };
-      if (sym) memberBySym.set(sym, entry);
-      if (item.kind === "method" && !methods.has(keyName)) methods.set(keyName, entry);
-      else if (item.kind === "get" && !getters.has(keyName)) getters.set(keyName, entry);
-      else if (item.kind === "set") setters.add(keyName);
+      if (sym) {memberBySym.set(sym, entry);}
+      if (item.kind === "method" && !methods.has(keyName)) {methods.set(keyName, entry);}
+      else if (item.kind === "get" && !getters.has(keyName)) {getters.set(keyName, entry);}
+      else if (item.kind === "set") {setters.add(keyName);}
     } else if (item.type === "PropertyDefinition") {
       if (isFunctionExpr(item.value)) {
         const sym = matchMemberSymbol(file, cls, keyName, startLine, endLine, "method");
         const entry = { sym, node: item, kind: "method", name: keyName };
-        if (sym) memberBySym.set(sym, entry);
-        if (!methods.has(keyName)) methods.set(keyName, entry);
+        if (sym) {memberBySym.set(sym, entry);}
+        if (!methods.has(keyName)) {methods.set(keyName, entry);}
       } else {
         const sym = matchMemberSymbol(file, cls, keyName, startLine, endLine, "property");
         const entry = { sym, node: item, kind: "field", name: keyName };
-        if (sym) memberBySym.set(sym, entry);
+        if (sym) {memberBySym.set(sym, entry);}
 
         const init = unwrapExpr(item.value);
         if (init?.type === "NewExpression") {
@@ -286,15 +286,15 @@ function getClassInfo(file, parsed, cls) {
   }
 
   walkClassThis(clsNode, null, (node) => {
-    if (node.type !== "AssignmentExpression" || node.operator !== "=") return;
+    if (node.type !== "AssignmentExpression" || node.operator !== "=") {return;}
     const lhs = unwrapExpr(node.left);
-    if (lhs?.type !== "MemberExpression" || unwrapExpr(lhs.object)?.type !== "ThisExpression") return;
+    if (lhs?.type !== "MemberExpression" || unwrapExpr(lhs.object)?.type !== "ThisExpression") {return;}
     const fieldName = getMemberPropName(lhs);
-    if (!fieldName || fieldBindings.has(fieldName)) return;
+    if (!fieldName || fieldBindings.has(fieldName)) {return;}
     const rhs = unwrapExpr(node.right);
-    if (rhs?.type !== "NewExpression") return;
+    if (rhs?.type !== "NewExpression") {return;}
     const callee = unwrapExpr(rhs.callee);
-    if (callee?.type === "Identifier") fieldBindings.set(fieldName, callee.name);
+    if (callee?.type === "Identifier") {fieldBindings.set(fieldName, callee.name);}
   });
 
   const info = { clsNode, methods, getters, setters, fieldBindings, fieldInitializers, memberBySym };
@@ -304,7 +304,7 @@ function getClassInfo(file, parsed, cls) {
 
 function findFocusNode(parsed, clsInfo, focusSymbol) {
   const direct = clsInfo.memberBySym.get(focusSymbol);
-  if (direct) return direct.node;
+  if (direct) {return direct.node;}
 
   let best = null;
   let bestSpan = -1;
@@ -337,14 +337,14 @@ function finalReturnedThisCall(methodNode, parsed) {
       : methodNode?.type === "PropertyDefinition"
         ? unwrapExpr(methodNode.value)
         : null;
-  if (!fn) return null;
+  if (!fn) {return null;}
 
-  let retExpr = null;
+  let retExpr;
   if (fn.body?.type === "BlockStatement") {
     const stmts = fn.body.body;
-    if (!Array.isArray(stmts) || stmts.length === 0) return null;
-    const last = stmts[stmts.length - 1];
-    if (last.type !== "ReturnStatement" || !last.argument) return null;
+    if (!Array.isArray(stmts) || stmts.length === 0) {return null;}
+    const last = stmts.at(-1);
+    if (last.type !== "ReturnStatement" || !last.argument) {return null;}
     retExpr = last.argument;
   } else if (fn.type === "ArrowFunctionExpression" && fn.body) {
     retExpr = fn.body;
@@ -353,23 +353,23 @@ function finalReturnedThisCall(methodNode, parsed) {
   }
 
   let expr = unwrapExpr(retExpr);
-  if (expr?.type === "AwaitExpression") expr = unwrapExpr(expr.argument);
-  if (expr?.type !== "CallExpression") return null;
+  if (expr?.type === "AwaitExpression") {expr = unwrapExpr(expr.argument);}
+  if (expr?.type !== "CallExpression") {return null;}
 
   const callee = unwrapExpr(expr.callee);
-  if (callee?.type !== "MemberExpression") return null;
-  if (unwrapExpr(callee.object)?.type !== "ThisExpression") return null;
+  if (callee?.type !== "MemberExpression") {return null;}
+  if (unwrapExpr(callee.object)?.type !== "ThisExpression") {return null;}
 
   const name = getMemberPropName(callee);
-  if (!name) return null;
+  if (!name) {return null;}
   return { name, line: parsed.lineOf(callee.property.start) };
 }
 
 function simpleGetterPrivateField(getterNode) {
   const stmts = getterNode?.value?.body?.body;
-  if (!Array.isArray(stmts) || stmts.length !== 1) return null;
+  if (!Array.isArray(stmts) || stmts.length !== 1) {return null;}
   const stmt = stmts[0];
-  if (stmt.type !== "ReturnStatement" || !stmt.argument) return null;
+  if (stmt.type !== "ReturnStatement" || !stmt.argument) {return null;}
   const arg = unwrapExpr(stmt.argument);
   if (
     arg?.type === "MemberExpression" &&
@@ -396,11 +396,11 @@ function findThisFieldWrites(parsed, clsNode, fieldName, skipNode) {
   const writes = [];
   walkClassThis(clsNode, skipNode, (node) => {
     let target = null;
-    if (node.type === "AssignmentExpression") target = unwrapExpr(node.left);
-    else if (node.type === "UpdateExpression") target = unwrapExpr(node.argument);
-    if (!target || target.type !== "MemberExpression") return;
-    if (unwrapExpr(target.object)?.type !== "ThisExpression") return;
-    if (getMemberPropName(target) !== fieldName) return;
+    if (node.type === "AssignmentExpression") {target = unwrapExpr(node.left);}
+    else if (node.type === "UpdateExpression") {target = unwrapExpr(node.argument);}
+    if (!target || target.type !== "MemberExpression") {return;}
+    if (unwrapExpr(target.object)?.type !== "ThisExpression") {return;}
+    if (getMemberPropName(target) !== fieldName) {return;}
     writes.push({
       line: parsed.lineOf(target.property.start),
       stateLabel: formatStateLabel(fieldName, node),
@@ -410,10 +410,10 @@ function findThisFieldWrites(parsed, clsNode, fieldName, skipNode) {
 }
 
 function resolveRelativeFile(fromPath, spec, filesByPath) {
-  if (!spec.startsWith("./") && !spec.startsWith("../")) return null;
+  if (!spec.startsWith("./") && !spec.startsWith("../")) {return null;}
   const dir = path.posix.dirname(fromPath);
   const raw = path.posix.normalize(dir === "." ? spec : `${dir}/${spec}`);
-  if (filesByPath.has(raw)) return filesByPath.get(raw);
+  if (filesByPath.has(raw)) {return filesByPath.get(raw);}
 
   const ext = path.posix.extname(raw).toLowerCase();
   const stem = ext ? raw.slice(0, -ext.length) : raw;
@@ -421,22 +421,22 @@ function resolveRelativeFile(fromPath, spec, filesByPath) {
   if (mapped) {
     for (const cand of mapped) {
       const hit = filesByPath.get(stem + cand);
-      if (hit) return hit;
+      if (hit) {return hit;}
     }
   }
   for (const cand of RESOLVE_EXTS) {
     const hit = filesByPath.get(raw + cand);
-    if (hit) return hit;
+    if (hit) {return hit;}
   }
   for (const cand of RESOLVE_EXTS) {
     const hit = filesByPath.get(`${raw}/index${cand}`);
-    if (hit) return hit;
+    if (hit) {return hit;}
   }
   return null;
 }
 
 export function evidence(index, focusSymbol, file) {
-  if (!index || !focusSymbol || !file) return [];
+  if (!index || !focusSymbol || !file) {return [];}
 
   const results = [];
   const seen = new Set();
@@ -445,9 +445,9 @@ export function evidence(index, focusSymbol, file) {
   const inFocus = (n) => n >= focusSymbol.startLine && n <= focusSymbol.endLine;
 
   const push = (item) => {
-    if (item.file === file && item.start === focusSymbol.startLine && item.end === focusSymbol.endLine) return false;
+    if (item.file === file && item.start === focusSymbol.startLine && item.end === focusSymbol.endLine) {return false;}
     const key = `${item.role}|${item.file.path}|${item.start}|${item.end}`;
-    if (seen.has(key)) return false;
+    if (seen.has(key)) {return false;}
     seen.add(key);
     results.push(item);
     return true;
@@ -467,17 +467,17 @@ export function evidence(index, focusSymbol, file) {
       walkClassThis(clsInfo.clsNode, focusNode, (node) => {
         if (node.type === "AssignmentExpression" && node.operator === "=") {
           const lhs = unwrapExpr(node.left);
-          if (lhs?.type === "MemberExpression") pureWriteTargets.add(lhs);
+          if (lhs?.type === "MemberExpression") {pureWriteTargets.add(lhs);}
           return;
         }
         if (focusEntry.kind === "method") {
-          if (node.type !== "CallExpression") return;
+          if (node.type !== "CallExpression") {return;}
           const callee = unwrapExpr(node.callee);
-          if (callee?.type !== "MemberExpression") return;
-          if (unwrapExpr(callee.object)?.type !== "ThisExpression") return;
-          if (getMemberPropName(callee) !== focusName) return;
+          if (callee?.type !== "MemberExpression") {return;}
+          if (unwrapExpr(callee.object)?.type !== "ThisExpression") {return;}
+          if (getMemberPropName(callee) !== focusName) {return;}
           const line = parsed.lineOf(callee.property.start);
-          if (inFocus(line) || isRemoved(file, line)) return;
+          if (inFocus(line) || isRemoved(file, line)) {return;}
           const enc = enclosingMember(file, cls, line);
           push({
             role: "caller",
@@ -489,11 +489,11 @@ export function evidence(index, focusSymbol, file) {
             anchor: focusAnchor,
           });
         } else if (node.type === "MemberExpression") {
-          if (pureWriteTargets.has(node)) return;
-          if (unwrapExpr(node.object)?.type !== "ThisExpression") return;
-          if (getMemberPropName(node) !== focusName) return;
+          if (pureWriteTargets.has(node)) {return;}
+          if (unwrapExpr(node.object)?.type !== "ThisExpression") {return;}
+          if (getMemberPropName(node) !== focusName) {return;}
           const line = parsed.lineOf(node.property.start);
-          if (inFocus(line) || isRemoved(file, line)) return;
+          if (inFocus(line) || isRemoved(file, line)) {return;}
           const enc = enclosingMember(file, cls, line);
           push({
             role: "caller",
@@ -513,12 +513,12 @@ export function evidence(index, focusSymbol, file) {
     const resolvedClassCache = new Map();
 
     const resolveClass = (className) => {
-      if (resolvedClassCache.has(className)) return resolvedClassCache.get(className);
+      if (resolvedClassCache.has(className)) {return resolvedClassCache.get(className);}
       let hit = null;
       const localCls = file.symbols.find((s) => s.kind === "class" && s.name === className);
       if (localCls) {
         const targetClsInfo = getClassInfo(file, parsed, localCls);
-        if (targetClsInfo) hit = { targetFile: file, targetParsed: parsed, targetCls: localCls, targetClsInfo };
+        if (targetClsInfo) {hit = { targetFile: file, targetParsed: parsed, targetCls: localCls, targetClsInfo };}
       } else {
         const imp = parsed.imports.get(className);
         const targetFile = imp ? resolveRelativeFile(file.path, imp.spec, filesByPath) : null;
@@ -528,7 +528,7 @@ export function evidence(index, focusSymbol, file) {
             (imp.isDefault ? targetFile.symbols.find((s) => s.kind === "class") : null);
           const targetParsed = targetCls ? getParsed(targetFile) : null;
           const targetClsInfo = targetCls && targetParsed ? getClassInfo(targetFile, targetParsed, targetCls) : null;
-          if (targetClsInfo) hit = { targetFile, targetParsed, targetCls, targetClsInfo };
+          if (targetClsInfo) {hit = { targetFile, targetParsed, targetCls, targetClsInfo };}
         }
       }
       resolvedClassCache.set(className, hit);
@@ -536,12 +536,12 @@ export function evidence(index, focusSymbol, file) {
     };
 
     const recordFieldRead = (name, line) => {
-      if (clsInfo.methods.has(name) || clsInfo.getters.has(name) || clsInfo.setters.has(name)) return;
-      if (!fieldsRead.has(name)) fieldsRead.set(name, line);
+      if (clsInfo.methods.has(name) || clsInfo.getters.has(name) || clsInfo.setters.has(name)) {return;}
+      if (!fieldsRead.has(name)) {fieldsRead.set(name, line);}
     };
 
     const emitMethodUse = (targetFile, targetParsed, targetClsInfo, target, anchor) => {
-      if (!target?.sym || target.sym === focusSymbol) return;
+      if (!target?.sym || target.sym === focusSymbol) {return;}
       const added = push({
         role: "use",
         methodCall: true,
@@ -552,11 +552,11 @@ export function evidence(index, focusSymbol, file) {
         line: target.sym.nameLine ?? target.sym.startLine,
         anchor,
       });
-      if (!added) return;
+      if (!added) {return;}
       const ret = finalReturnedThisCall(target.node, targetParsed);
-      if (!ret || isRemoved(targetFile, ret.line)) return;
+      if (!ret || isRemoved(targetFile, ret.line)) {return;}
       const retTarget = targetClsInfo.methods.get(ret.name);
-      if (!retTarget?.sym || retTarget.sym === target.sym || retTarget.sym === focusSymbol) return;
+      if (!retTarget?.sym || retTarget.sym === target.sym || retTarget.sym === focusSymbol) {return;}
       push({
         role: "returns",
         title: retTarget.sym.name,
@@ -582,20 +582,20 @@ export function evidence(index, focusSymbol, file) {
       walkThisScope(focusBody, null, (node) => {
         if (node.type === "AssignmentExpression" && node.operator === "=") {
           const lhs = unwrapExpr(node.left);
-          if (lhs?.type === "MemberExpression") pureWriteTargets.add(lhs);
+          if (lhs?.type === "MemberExpression") {pureWriteTargets.add(lhs);}
           return;
         }
 
         if (node.type === "CallExpression") {
           const callee = unwrapExpr(node.callee);
-          if (callee?.type !== "MemberExpression") return;
+          if (callee?.type !== "MemberExpression") {return;}
           callCallees.add(callee);
 
           const propName = getMemberPropName(callee);
-          if (!propName) return;
+          if (!propName) {return;}
           const obj = unwrapExpr(callee.object);
           const anchor = parsed.lineOf(callee.property.start);
-          if (isRemoved(file, anchor)) return;
+          if (isRemoved(file, anchor)) {return;}
 
           if (obj?.type === "ThisExpression") {
             const target = clsInfo.methods.get(propName);
@@ -606,7 +606,7 @@ export function evidence(index, focusSymbol, file) {
             }
           } else if (obj?.type === "MemberExpression" && unwrapExpr(obj.object)?.type === "ThisExpression") {
             const fieldName = getMemberPropName(obj);
-            if (!fieldName) return;
+            if (!fieldName) {return;}
             recordFieldRead(fieldName, parsed.lineOf(obj.property.start));
             const className = clsInfo.fieldBindings.get(fieldName);
             const resolved = className ? resolveClass(className) : null;
@@ -619,12 +619,12 @@ export function evidence(index, focusSymbol, file) {
         }
 
         if (node.type === "MemberExpression") {
-          if (callCallees.has(node) || pureWriteTargets.has(node)) return;
+          if (callCallees.has(node) || pureWriteTargets.has(node)) {return;}
           const propName = getMemberPropName(node);
-          if (!propName) return;
+          if (!propName) {return;}
           const obj = unwrapExpr(node.object);
           const anchor = parsed.lineOf(node.property.start);
-          if (isRemoved(file, anchor)) return;
+          if (isRemoved(file, anchor)) {return;}
 
           if (obj?.type === "ThisExpression") {
             const getter = clsInfo.getters.get(propName);
@@ -651,7 +651,7 @@ export function evidence(index, focusSymbol, file) {
             }
           } else if (obj?.type === "MemberExpression" && unwrapExpr(obj.object)?.type === "ThisExpression") {
             const fieldName = getMemberPropName(obj);
-            if (!fieldName) return;
+            if (!fieldName) {return;}
             recordFieldRead(fieldName, parsed.lineOf(obj.property.start));
             const className = clsInfo.fieldBindings.get(fieldName);
             const resolved = className ? resolveClass(className) : null;
@@ -682,7 +682,7 @@ export function evidence(index, focusSymbol, file) {
 
     for (const [field, anchor] of fieldsRead) {
       for (const { line, stateLabel } of findThisFieldWrites(parsed, clsInfo.clsNode, field, focusNode)) {
-        if (inFocus(line) || isRemoved(file, line)) continue;
+        if (inFocus(line) || isRemoved(file, line)) {continue;}
         const enc = enclosingMember(file, cls, line);
         push({
           role: "state",
@@ -700,14 +700,14 @@ export function evidence(index, focusSymbol, file) {
     const seenGetterFields = new Set();
     for (const use of resolvedGetterUses) {
       const privateField = simpleGetterPrivateField(use.getterNode);
-      if (!privateField) continue;
+      if (!privateField) {continue;}
       const gKey = `${use.targetFile.path}|${use.targetCls.startLine}|${privateField}`;
-      if (seenGetterFields.has(gKey)) continue;
+      if (seenGetterFields.has(gKey)) {continue;}
       seenGetterFields.add(gKey);
       const skip = use.targetFile === file ? focusNode : use.getterNode;
       for (const { line, stateLabel } of findThisFieldWrites(use.targetParsed, use.targetClsInfo.clsNode, privateField, skip)) {
-        if (isRemoved(use.targetFile, line)) continue;
-        if (use.targetFile === file && inFocus(line)) continue;
+        if (isRemoved(use.targetFile, line)) {continue;}
+        if (use.targetFile === file && inFocus(line)) {continue;}
         const enc = enclosingMember(use.targetFile, use.targetCls, line);
         push({
           role: "state",
@@ -724,7 +724,7 @@ export function evidence(index, focusSymbol, file) {
 
     for (const [field, anchor] of fieldsRead) {
       const line = clsInfo.fieldInitializers.get(field);
-      if (line == null || inFocus(line) || isRemoved(file, line)) continue;
+      if (line === null || line === undefined || inFocus(line) || isRemoved(file, line)) {continue;}
       const enc = enclosingMember(file, cls, line);
       push({
         role: "state",
@@ -746,8 +746,8 @@ export function evidence(index, focusSymbol, file) {
     );
   for (const call of matchingCalls) {
     const callerFile = filesByPath.get(call.file);
-    if (!callerFile || isRemoved(callerFile, call.line)) continue;
-    if (callerFile === file && inFocus(call.line)) continue;
+    if (!callerFile || isRemoved(callerFile, call.line)) {continue;}
+    if (callerFile === file && inFocus(call.line)) {continue;}
     const enc =
       (call.from && callerFile.symbols.find((s) => s.id === call.from)) ||
       innermost(

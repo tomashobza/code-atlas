@@ -1,0 +1,10 @@
+(class_definition name: (identifier) @class)
+(function_definition name: (identifier) @function)
+(call function: [(identifier) (attribute)] @call)
+[(import_statement) (import_from_statement)] @import
+(assignment left: (identifier) @binding)
+(for_statement left: (identifier) @binding)
+(parameters (identifier) @binding)
+(default_parameter name: (identifier) @binding)
+(typed_parameter (identifier) @binding)
+(typed_default_parameter name: (identifier) @binding)

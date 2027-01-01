@@ -8,6 +8,7 @@ final class ControlsPanelView: NSVisualEffectView {
     var onExitGraph: (() -> Void)?
     var onZoomOut: (() -> Void)?
     var onZoomReset: (() -> Void)?
+    var onFind: (() -> Void)?
     var onZoomIn: (() -> Void)?
     var onToggleLayer: ((FileLayer, Bool) -> Void)?
     var onShowAllLayers: (() -> Void)?
@@ -80,6 +81,8 @@ final class ControlsPanelView: NSVisualEffectView {
     let zoomOutButton: NSButton
     let zoomResetButton: NSButton
     let zoomInButton: NSButton
+    private let findButton = ControlsPanelView.makeIconButton(
+        symbol: "magnifyingglass", tooltip: "Find Files and Folders (⌘F)", identifier: "hud-find-button")
     let disclosureButton: NSButton
     let showAllButton: NSButton
 
@@ -260,6 +263,8 @@ final class ControlsPanelView: NSVisualEffectView {
         zoomInButton.target = self
         zoomInButton.action = #selector(zoomInClicked)
 
+        findButton.target = self
+        findButton.action = #selector(findClicked)
         disclosureButton.target = self
         disclosureButton.action = #selector(disclosureClicked)
         disclosureButton.setAccessibilityRole(.disclosureTriangle)
@@ -274,6 +279,7 @@ final class ControlsPanelView: NSVisualEffectView {
             zoomResetButton,
             zoomInButton,
             Self.makeVerticalSeparator(),
+            findButton,
             disclosureButton,
         ])
         headerStack.orientation = .horizontal
@@ -393,6 +399,7 @@ final class ControlsPanelView: NSVisualEffectView {
 
         var shortcuts: [(String, String)] = [
             ("Pan", "Drag / 2-finger scroll"),
+            ("Pan vertically", "⇧Scroll"),
             ("Zoom", "Pinch / ⌘Scroll / + −"),
             ("Fit / 100%", "0 / 1"),
             ("Focus symbol", "Click symbol / Esc"),
@@ -454,6 +461,7 @@ final class ControlsPanelView: NSVisualEffectView {
     @objc private func exitGraphClicked() { onExitGraph?() }
     @objc private func zoomOutClicked() { onZoomOut?() }
     @objc private func zoomResetClicked() { onZoomReset?() }
+    @objc private func findClicked() { onFind?() }
     @objc private func zoomInClicked() { onZoomIn?() }
     @objc private func disclosureClicked() { toggleExpanded() }
     @objc private func showAllClicked() { onShowAllLayers?() }

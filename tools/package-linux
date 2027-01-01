@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Build a relocatable bundle for the host's Linux architecture and libc.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[[ $(uname -s) == Linux ]] || { echo 'Build this package on Linux.' >&2; exit 1; }
+name="code-atlas-linux-$(uname -m)"
+mkdir -p dist
+stage=$(mktemp -d "$PWD/dist/.stage.XXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+pkg="$stage/$name"
+mkdir -p "$pkg"/{bin,indexer,tools,licenses}
+target=${CARGO_TARGET_DIR:-"$PWD/viewer/target"}
+host=$(rustc -vV | sed -n 's/^host: //p')
+cargo build --manifest-path viewer/Cargo.toml --target-dir "$target" --release --locked
+install -m755 "$target/release/atlas-viewer" "$pkg/bin/"
+install -m755 atlas "$pkg/"
+cp README.md "$pkg/"
+cp viewer/assets/OFL.txt "$pkg/licenses/JetBrainsMono-OFL.txt"
+cp indexer/{index,diff,reading,evidence}.mjs indexer/package{,-lock}.json "$pkg/indexer/"
+cp -R indexer/languages "$pkg/indexer/"
+cp tools/indexer-flow.json "$pkg/tools/"
+npm ci --prefix "$pkg/indexer" --omit=dev --ignore-scripts --no-audit --no-fund
+# Check the native parser binding from the staged installation.
+node "$pkg/indexer/index.mjs" "$pkg/indexer" > "$stage/check.json"
+node -e 'if (!require(process.argv[1]).files.length) process.exit(1)' "$stage/check.json"
+tar -C "$stage" -czf "$stage/$name.tar.gz" "$name"
+mv "$stage/$name.tar.gz" dist/
+(cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+echo "Built dist/$name.tar.gz for $host"

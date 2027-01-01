@@ -4,9 +4,40 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "lint": "oxlint ."
   },
   "dependencies": {
-    "oxc-parser": "latest"
+    "@lumis-sh/wasm-kotlin": "^0.26.8",
+    "@lumis-sh/wasm-sql": "^0.26.9",
+    "oxc-parser": "latest",
+    "tree-sitter": "^0.25.1",
+    "tree-sitter-bash": "^0.25.1",
+    "tree-sitter-c": "^0.24.1",
+    "tree-sitter-cpp": "^0.23.4",
+    "tree-sitter-java": "^0.23.5",
+    "tree-sitter-python": "^0.25.0",
+    "tree-sitter-rust": "^0.24.0",
+    "tree-sitter-swift": "^0.7.8",
+    "web-tree-sitter": "^0.26.13"
+  },
+  "devDependencies": {
+    "@cloudflare/oxlint-config": "^0.4.0",
+    "oxlint": "^1.97.0",
+    "tsrs": "^7.1.0"
+  },
+  "overrides": {
+    "tree-sitter-java": {
+      "tree-sitter": "$tree-sitter"
+    },
+    "tree-sitter-rust": {
+      "tree-sitter": "$tree-sitter"
+    },
+    "tree-sitter-c": {
+      "tree-sitter": "$tree-sitter"
+    },
+    "tree-sitter-cpp": {
+      "tree-sitter": "$tree-sitter"
+    }
   }
 }
